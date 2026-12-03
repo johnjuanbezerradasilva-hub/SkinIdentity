@@ -2,6 +2,7 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdint.h>
+#include <math.h>
 
 MYMODCFG(local.skinidentity, SkinIdentity, 1.0, user)
 
@@ -13,6 +14,8 @@ MYMODCFG(local.skinidentity, SkinIdentity, 1.0, user)
 
 struct CVector { float x, y, z; };
 typedef uint8_t (*Bool1_t)(void*);
+typedef uint8_t (*Bool2_t)(void*, uint8_t);
+typedef void*   (*GetPad_t)(int);
 typedef int     (*GetRef_t)(void*);
 typedef void    (*Acq_t)(int, int, uint32_t);
 typedef void    (*Help_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
@@ -23,9 +26,12 @@ typedef void*   (*TaskNew_t)(unsigned);
 typedef void*   (*TurnFace_t)(void*, void*, float, float);
 typedef void*   (*KillPed_t)(void*, void*, int, uint32_t, uint32_t, uint32_t, int);
 typedef void    (*SetTask_t)(void*, void*, int, bool);
+typedef void    (*JoinGrp_t)(void*, void*);
 
-static Bool1_t IsAlive = nullptr;
-static GetRef_t GetPedRef = nullptr;
+static Bool1_t IsAlive, SprintDown, YesDown, InGroup;
+static Bool2_t GetTarget;
+static GetPad_t GetPad;
+static GetRef_t GetPedRef;
 static Acq_t SetAcq = nullptr, ClearAcq = nullptr;
 static Help_t SetHelp = nullptr;
 static PedSay_t PedSay = nullptr;
@@ -35,11 +41,12 @@ static TaskNew_t TaskNew = nullptr;
 static TurnFace_t TurnFaceC = nullptr;
 static KillPed_t KillPedC = nullptr;
 static SetTask_t SetTask = nullptr;
+static JoinGrp_t JoinGroup = nullptr;
 static uint32_t *g_timeMs = nullptr, g_vtHate = 0, g_vtDislike = 0;
 static uint8_t** g_pedPool = nullptr;
 
 static void* g_lastPlayer = nullptr;
-static uint32_t g_lastScan = 0;
+static uint32_t g_lastScan = 0, g_lastHint = 0;
 static int g_lastModel = -1, g_allyType = -1;
 static uint32_t g_rivalMask = 0;
 
@@ -60,18 +67,6 @@ static void GetPos(void* e, CVector* o) {
 static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
 static inline uint16_t PedModel(void* p) { return *(uint16_t*)((uint8_t*)p + 0x26); }
 
-static int OriginalGangOfModel(uint16_t mdl) {
-    if(mdl >= 102 && mdl <= 104) return 7;  // Ballas
-    if(mdl >= 105 && mdl <= 107) return 8;  // Grove
-    if(mdl >= 108 && mdl <= 110) return 9;  // Vagos
-    if(mdl >= 173 && mdl <= 175) return 10; // Rifa
-    if(mdl >= 121 && mdl <= 123) return 11; // Da Nang
-    if(mdl >= 124 && mdl <= 127) return 12; // Mafia
-    if(mdl >= 117 && mdl <= 120) return 13; // Triads
-    if(mdl >= 114 && mdl <= 116) return 14; // Aztecas
-    return -1;
-}
-
 static bool IsPoolPed(void* ptr) {
     if(!ptr || !g_pedPool || !*g_pedPool) return false;
     uint8_t *pp = *g_pedPool, *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
@@ -84,8 +79,7 @@ static bool IsPoolPed(void* ptr) {
 static ProvokeState* FindProvoke(int ref) {
     for(int i = 0; i < MAX_PROVOKED; ++i) if(g_prov[i].ref == ref) return &g_prov[i];
     for(int i = 0; i < MAX_PROVOKED; ++i) if(!g_prov[i].ref) { g_prov[i] = {ref, 0}; return &g_prov[i]; }
-    g_prov[0] = {ref, 0};
-    return &g_prov[0];
+    g_prov[0] = {ref, 0}; return &g_prov[0];
 }
 
 static void ResetAllRelations() {
@@ -135,12 +129,21 @@ DECL_HOOK(uint8_t, AcqEvent_AffectsPed, void* self, void* ped)
 {
     if(g_lastPlayer && ped && ped != g_lastPlayer && g_allyType >= 6 && g_allyType <= 16) {
         uint32_t vt = *(uint32_t*)self;
-        int orig = OriginalGangOfModel(PedModel(ped));
-        if((vt == g_vtHate || vt == g_vtDislike) && (PedType(ped) == g_allyType || orig == g_allyType)) {
+        if((vt == g_vtHate || vt == g_vtDislike) && PedType(ped) == g_allyType) {
             if(*(void**)((uint8_t*)self + 0x0C) == g_lastPlayer) return 0;
         }
     }
     return AcqEvent_AffectsPed(self, ped);
+}
+
+DECL_HOOKv(CPed_SayHook, void* self, uint16_t phraseId, uint32_t delay, float prob, uint8_t ovr, uint8_t force, uint8_t fe)
+{
+    if(g_lastPlayer && self && self != g_lastPlayer && g_allyType >= 6 && g_allyType <= 16 && PedType(self) == g_allyType) {
+        CVector a, b; GetPos(self, &a); GetPos(g_lastPlayer, &b);
+        float dx = a.x-b.x, dy = a.y-b.y;
+        if(dx*dx + dy*dy <= 144.0f && phraseId >= 35 && phraseId <= 75) return; // silencia provocacoes de aliados
+    }
+    CPed_SayHook(self, phraseId, delay, prob, ovr, force, fe);
 }
 
 DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool speak)
@@ -148,9 +151,7 @@ DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool 
     ComputeDamageResponse(self, victim, dmgResp, speak);
     if(!self || !g_lastPlayer || victim != g_lastPlayer || g_allyType < 6 || g_allyType > 16) return;
     void* atk = *(void**)self;
-    if(!IsPoolPed(atk) || atk == g_lastPlayer || !IsAlive(atk)) return;
-    int aOrig = OriginalGangOfModel(PedModel(atk));
-    if(aOrig == g_allyType || PedType(atk) == g_allyType) return;
+    if(!IsPoolPed(atk) || atk == g_lastPlayer || !IsAlive(atk) || PedType(atk) == g_allyType) return;
 
     uint8_t* pp = g_pedPool ? *g_pedPool : nullptr; if(!pp) return;
     uint8_t *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
@@ -160,8 +161,7 @@ DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool 
     for(int i = 0; i < sz; ++i) {
         if(flg[i] & 0x80) continue;
         uint8_t* p = obj + (size_t)i * 0x7CC;
-        if(p == g_lastPlayer || p == atk || !IsAlive(p)) continue;
-        if(OriginalGangOfModel(PedModel(p)) != g_allyType && PedType(p) != g_allyType) continue;
+        if(p == g_lastPlayer || p == atk || !IsAlive(p) || PedType(p) != g_allyType) continue;
         CVector q; GetPos(p, &q);
         float dx = q.x-me.x, dy = q.y-me.y, dz = q.z-me.z;
         if(dx*dx + dy*dy + dz*dz > DEFEND_RANGE * DEFEND_RANGE) continue;
@@ -169,6 +169,26 @@ DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool 
         void* t = TaskNew(0x90);
         if(in && t) { KillPedC(t, atk, -1, 0, 0, 0, 1); SetTask(in + 4, t, 3, false); }
     }
+}
+
+static uint8_t* FindAimedAlly(void* self) {
+    uint8_t *pp = *g_pedPool, *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
+    if(sz > 140) sz = 140;
+    CVector me; GetPos(self, &me);
+    uint8_t* m = *(uint8_t**)((uint8_t*)self + 0x14);
+    const float* fwd = m ? (const float*)(m + 0x10) : nullptr;
+    uint8_t* best = nullptr; float bd2 = 36.0f;
+    for(int i = 0; i < sz; ++i) {
+        if(flg[i] & 0x80) continue;
+        uint8_t* p = obj + (size_t)i * 0x7CC;
+        if(p == self || !IsAlive(p) || PedType(p) != g_allyType || InGroup(p)) continue;
+        CVector q; GetPos(p, &q);
+        float dx = q.x-me.x, dy = q.y-me.y, dz = q.z-me.z, d2 = dx*dx+dy*dy+dz*dz;
+        if(d2 > bd2) continue;
+        if(fwd && d2 > 1.0f && (dx*fwd[0] + dy*fwd[1]) <= 0.3f * sqrtf(d2)) continue;
+        bd2 = d2; best = p;
+    }
+    return best;
 }
 
 DECL_HOOKv(PlayerPed_ProcessControl, void* self)
@@ -179,6 +199,16 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         g_lastPlayer = self; g_lastScan = now; g_lastModel = -1; g_allyType = -1; g_rivalMask = 0;
         return;
     }
+
+    void* pad = GetPad(0);
+    if(pad && g_allyType >= 7 && g_allyType <= 14 && g_pedPool && *g_pedPool && GetTarget(pad, false)) {
+        uint8_t* ally = FindAimedAlly(self);
+        if(ally) {
+            if(SprintDown(pad) || YesDown(pad)) { JoinGroup(self, ally); Say("Aliado recrutado!"); }
+            else if(now - g_lastHint > 3500) { Say("Aperte CORRER para recrutar aliado."); g_lastHint = now; }
+        }
+    }
+
     if(now - g_lastScan < SCAN_MS) return;
     g_lastScan = now;
 
@@ -194,21 +224,13 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         if(flg[i] & 0x80) continue;
         uint8_t* p = obj + (size_t)i * 0x7CC;
         if(p == self || !IsAlive(p)) continue;
-
-        int orig = OriginalGangOfModel(PedModel(p));
-        int pt = (orig != -1) ? orig : PedType(p);
+        int pt = PedType(p);
         uint8_t* in = *(uint8_t**)(p + 0x440); if(!in) continue;
 
-        if(g_allyType >= 7 && g_allyType <= 14 && orig == g_allyType) {
-            if(PedType(p) != 8) *(int*)(p + 0x59C) = 8; // 100% amigavel + recrutavel
+        if(pt == g_allyType) {
             uint8_t* kt = (uint8_t*)FindActiveTask(in + 4, 1000);
             if(kt && *(void**)(kt + 0x10) == self) SetTask(in + 4, nullptr, 3, false);
-        } else if(orig != -1 && PedType(p) != orig && g_allyType != orig) {
-            *(int*)(p + 0x59C) = orig;
-        }
-
-        if(g_allyType >= 6 && (g_rivalMask & (1u << pt))) {
-            if(orig == 8 && PedType(p) == 8) *(int*)(p + 0x59C) = 7; // Grove vira hostil quando CJ e rival
+        } else if(g_allyType >= 6 && (g_rivalMask & (1u << pt))) {
             CVector q; GetPos(p, &q);
             float dx = q.x-me.x, dy = q.y-me.y, dz = q.z-me.z;
             if(dx*dx + dy*dy + dz*dz <= RIVAL_RANGE * RIVAL_RANGE) {
@@ -221,7 +243,7 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
                             ps->attackAt = now + PROVOKE_MS;
                             void* tt = TaskNew(0x80);
                             if(tt) { TurnFaceC(tt, self, 3.5f, 0.2f); SetTask(in + 4, tt, 3, false); }
-                            PedSay(p, 47, 0, 1.0f, 0, 1, 0); // provoca primeiro
+                            PedSay(p, 47, 0, 1.0f, 0, 1, 0);
                         } else if(now >= ps->attackAt) {
                             void* t = TaskNew(0x90);
                             if(t) { KillPedC(t, self, -1, 0, 0, 0, 1); SetTask(in + 4, t, 3, false); }
@@ -238,6 +260,11 @@ extern "C" void OnModLoad()
 {
     void* h = aml->GetLibHandle("libGTASA.so"); if(!h) return;
     SYM(IsAlive, Bool1_t, "_ZNK4CPed7IsAliveEv");
+    SYM(InGroup, Bool1_t, "_ZN10CPedGroups16IsInPlayersGroupEPK4CPed");
+    SYM(GetPad, GetPad_t, "_ZN4CPad6GetPadEi");
+    SYM(GetTarget, Bool2_t, "_ZN4CPad9GetTargetEb");
+    SYM(SprintDown, Bool1_t, "_ZN4CPad14SprintJustDownEv");
+    SYM(YesDown, Bool1_t, "_ZN4CPad23ConversationYesJustDownEv");
     SYM(GetPedRef, GetRef_t, "_ZN6CPools9GetPedRefEP4CPed");
     SYM(SetAcq, Acq_t, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
     SYM(ClearAcq, Acq_t, "_ZN8CPedType26ClearPedTypeAsAcquaintanceEiij");
@@ -249,6 +276,7 @@ extern "C" void OnModLoad()
     SYM(TurnFaceC, TurnFace_t, "_ZN35CTaskComplexTurnToFaceEntityOrCoordC1EP7CEntityff");
     SYM(KillPedC, KillPed_t, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
     SYM(SetTask, SetTask_t, "_ZN12CTaskManager7SetTaskEP5CTaskib");
+    SYM(JoinGroup, JoinGrp_t, "_ZN10CPlayerPed23MakeThisPedJoinOurGroupEP4CPed");
     SYM(g_timeMs, uint32_t*, "_ZN6CTimer22m_snTimeInMillisecondsE");
     SYM(g_pedPool, uint8_t**, "_ZN6CPools11ms_pPedPoolE");
     uint32_t vtH = (uint32_t)aml->GetSym(h, "_ZTV25CEventAcquaintancePedHate");
@@ -256,6 +284,7 @@ extern "C" void OnModLoad()
     if(!vtH || !vtD) return; g_vtHate = vtH + 8; g_vtDislike = vtD + 8;
 
     HOOKSYM(AcqEvent_AffectsPed, h, "_ZNK21CEventAcquaintancePed10AffectsPedEP4CPed");
+    HOOKSYM(CPed_SayHook, h, "_ZN4CPed3SayEtjfhhh");
     HOOKSYM(ComputeDamageResponse, h, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
     HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
 }
