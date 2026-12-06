@@ -1,182 +1,132 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
-#include <mod/config.h>
 #include <stdint.h>
+#include <math.h>
 
-MYMODCFG(local.yourskinyourgang, YourSkinYourGang, 0.2, user)
+MYMODCFG(net.johnjuan.bumpspeech, BumpSpeech, 1.0, JohnJuan)
 
-#define OFF_MODEL 0x26
-#define MAX_MODELS 20000
+struct CVector { float x, y, z; };
+struct CPool { uint8_t* objects; uint8_t* flags; int size; int firstFree; };
 
-enum Faction
-{
-    FACTION_NEUTRAL = 0,
-    FACTION_BALLAS,
-    FACTION_GROVE,
-    FACTION_VAGOS,
-    FACTION_AZTECAS,
-    FACTION_TRIADS,
-    FACTION_DANANG,
-    FACTION_MAFIA,
-    FACTION_RIFA
-};
+static uintptr_t g_lib = 0;
+static CPool** pPedPool = nullptr;
+static uint32_t* pTimeMs = nullptr;
 
-static int g_lastModel = -1;
-static int g_lastFaction = -1;
+static void* (*FindPlayerPed)(int) = nullptr;
+static bool  (*IsAlive)(void*) = nullptr;
+static void  (*SpeechStop)(void*) = nullptr;
+static void  (*SpeechInit)(void*, void*) = nullptr;
 
-static bool g_debug = true;
+static int g_lastModel = 0;
+static bool g_playerTurn = false;
+static uint32_t g_lastBumpMs = 0;
+static void* g_lastBumpPed = nullptr;
+static bool g_inHook = false;
 
-static Faction GetFactionFromModel(int model)
-{
-    if(model <= 0 || model >= MAX_MODELS)
-        return FACTION_NEUTRAL;
-
-    // Ballas
-    if(model >= 102 && model <= 104)
-        return FACTION_BALLAS;
-
-    // Grove Street Families
-    if(model >= 105 && model <= 107)
-        return FACTION_GROVE;
-
-    // Los Santos Vagos
-    if(model >= 108 && model <= 110)
-        return FACTION_VAGOS;
-
-    // Varrios Los Aztecas
-    if(model >= 114 && model <= 116)
-        return FACTION_AZTECAS;
-
-    // San Fierro Triads
-    if(model >= 117 && model <= 119)
-        return FACTION_TRIADS;
-
-    // Da Nang Boys
-    if(model >= 121 && model <= 123)
-        return FACTION_DANANG;
-
-    // Italian Mafia
-    if(model >= 124 && model <= 126)
-        return FACTION_MAFIA;
-
-    // San Fierro Rifa
-    if(model >= 173 && model <= 175)
-        return FACTION_RIFA;
-
-    return FACTION_NEUTRAL;
+static inline uint16_t ModelId(void* e) { return *(uint16_t*)((uint8_t*)e + 0x26); }
+static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
+static inline void SetPedType(void* p, int t) { *(int*)((uint8_t*)p + 0x59C) = t; }
+static inline void* Veh(void* p) { return *(void**)((uint8_t*)p + 0x590); }
+static inline CVector Pos(void* e) {
+    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
+    if(m) return *(CVector*)(m + 0x30);
+    return *(CVector*)((uint8_t*)e + 0x04);
+}
+static inline float Dist2(const CVector& a, const CVector& b) {
+    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx*dx + dy*dy + dz*dz;
 }
 
-static const char* GetFactionName(Faction faction)
-{
-    switch(faction)
-    {
-        case FACTION_BALLAS:
-            return "Ballas";
+DECL_HOOKv(PedSayHook, void* ped, uint16_t phrase, uint32_t delay, float prob, uint8_t overSil, uint8_t forceAud, uint8_t frontEnd) {
+    void* player = FindPlayerPed ? FindPlayerPed(0) : nullptr;
+    if(!g_inHook && player && g_lastModel != 0 && phrase == 28 && ped && ped != player) {
+        g_inHook = true;
+        if(pTimeMs) g_lastBumpMs = *pTimeMs;
+        g_lastBumpPed = ped;
+        g_playerTurn = !g_playerTurn;
 
-        case FACTION_GROVE:
-            return "Grove Street";
+        if(g_playerTurn) {
+            int oldType = PedType(player);
+            SetPedType(player, 4);
+            PedSayHook(player, 28, 0, 1.0f, 1, 0, 0);
+            SetPedType(player, oldType);
+        } else {
+            PedSayHook(ped, 28, delay, 1.0f, 1, forceAud, frontEnd);
+        }
+        g_inHook = false;
+        return;
+    }
+    PedSayHook(ped, phrase, delay, prob, overSil, forceAud, frontEnd);
+}
 
-        case FACTION_VAGOS:
-            return "Los Santos Vagos";
+static void SyncPlayerVoice(void* player, int model) {
+    void* speech = (uint8_t*)player + 0x298;
+    if(SpeechStop) SpeechStop(speech);
+    if(!SpeechInit) return;
 
-        case FACTION_AZTECAS:
-            return "Aztecas";
+    int oldType = PedType(player);
+    if(model != 0) SetPedType(player, 4); // Forca carregar a voz do NPC da skin
+    SpeechInit(speech, player);
+    SetPedType(player, oldType);
+}
 
-        case FACTION_TRIADS:
-            return "Triads";
+DECL_HOOKv(PlayerControlHook, void* player) {
+    PlayerControlHook(player);
+    if(!player || !pPedPool || !*pPedPool || !pTimeMs) return;
 
-        case FACTION_DANANG:
-            return "Da Nang Boys";
+    int model = ModelId(player);
+    if(model != g_lastModel) {
+        g_lastModel = model;
+        g_playerTurn = false;
+        SyncPlayerVoice(player, model);
+    }
 
-        case FACTION_MAFIA:
-            return "Mafia";
+    if(g_lastModel == 0 || Veh(player) || !IsAlive(player)) return;
 
-        case FACTION_RIFA:
-            return "San Fierro Rifa";
+    uint32_t now = *pTimeMs;
+    if(now - g_lastBumpMs < 1400) return;
 
-        default:
-            return "Neutral";
+    CVector pPos = Pos(player);
+    CPool* pool = *pPedPool;
+    for(int i = 0; i < pool->size; ++i) {
+        if(pool->flags[i] & 0x80) continue;
+        void* ped = pool->objects + i * 0x7CC;
+        if(ped == player || !IsAlive(ped) || Veh(ped)) continue;
+
+        float d2 = Dist2(pPos, Pos(ped));
+        if(d2 < 0.72f && (ped != g_lastBumpPed || now - g_lastBumpMs >= 2500)) {
+            g_lastBumpMs = now;
+            g_lastBumpPed = ped;
+            g_playerTurn = !g_playerTurn;
+
+            g_inHook = true;
+            if(g_playerTurn) {
+                int oldType = PedType(player);
+                SetPedType(player, 4);
+                PedSayHook(player, 28, 0, 1.0f, 1, 0, 0);
+                SetPedType(player, oldType);
+            } else {
+                PedSayHook(ped, 28, 0, 1.0f, 1, 0, 0);
+            }
+            g_inHook = false;
+            break;
+        }
     }
 }
 
-static void UpdatePlayerFaction(void* ped)
-{
-    if(!ped)
-        return;
+#define SYM(var, name) *(void**)(&var) = aml->GetSym(g_lib, name)
 
-    uint8_t* data = (uint8_t*)ped;
+extern "C" void OnModLoad() {
+    g_lib = aml->GetLibHandle("libGTASA.so");
+    if(!g_lib) return;
 
-    int model = *(uint16_t*)(data + OFF_MODEL);
+    SYM(pPedPool, "_ZN6CPools11ms_pPedPoolE");
+    SYM(pTimeMs, "_ZN6CTimer22m_snTimeInMillisecondsE");
+    SYM(FindPlayerPed, "_Z13FindPlayerPedi");
+    SYM(IsAlive, "_ZNK4CPed7IsAliveEv");
+    SYM(SpeechStop, "_ZN23CAEPedSpeechAudioEntity17StopCurrentSpeechEv");
+    SYM(SpeechInit, "_ZN23CAEPedSpeechAudioEntity10InitialiseEP7CEntity");
 
-    if(model < 0 || model >= MAX_MODELS)
-        return;
-
-    if(model == g_lastModel)
-        return;
-
-    g_lastModel = model;
-
-    Faction faction = GetFactionFromModel(model);
-
-    if((int)faction == g_lastFaction)
-        return;
-
-    g_lastFaction = (int)faction;
-
-    if(g_debug)
-    {
-        logger->Info(
-            "[YSYG] Skin changed | Model: %d | Faction: %s",
-            model,
-            GetFactionName(faction)
-        );
-    }
-}
-
-DECL_HOOKv(PlayerPed_ProcessAnimGroups, void* self)
-{
-    PlayerPed_ProcessAnimGroups(self);
-
-    UpdatePlayerFaction(self);
-}
-
-ON_MOD_LOAD()
-{
-    logger->SetTag("YourSkinYourGang");
-
-    g_debug = cfg->GetBool("Debug", true);
-
-    logger->Info("================================");
-    logger->Info("Your Skin Your Gang v0.2");
-    logger->Info("Initializing faction detection...");
-    logger->Info("================================");
-
-    void* h = aml->GetLibHandle("libGTASA.so");
-
-    if(!h)
-    {
-        logger->Error("Could not find libGTASA.so");
-        return;
-    }
-
-    void* processAnim = aml->GetSym(
-        h,
-        "_ZN10CPlayerPed17ProcessAnimGroupsEv"
-    );
-
-    if(!processAnim)
-    {
-        logger->Error("ProcessAnimGroups symbol not found!");
-        return;
-    }
-
-    HOOKSYM(
-        PlayerPed_ProcessAnimGroups,
-        h,
-        "_ZN10CPlayerPed17ProcessAnimGroupsEv"
-    );
-
-    logger->Info("Faction detection hook installed!");
-    logger->Info("Civilian skins: Neutral");
-    logger->Info("Your Skin Your Gang v0.2 initialized!");
+    HOOKSYM(PedSayHook, g_lib, "_ZN4CPed3SayEtjfhhh");
+    HOOKSYM(PlayerControlHook, g_lib, "_ZN10CPlayerPed14ProcessControlEv");
 }
