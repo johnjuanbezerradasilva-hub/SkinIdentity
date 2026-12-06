@@ -3,12 +3,12 @@
 #include <stdint.h>
 #include <math.h>
 
-MYMODCFG(net.johnjuan.bumpspeech, BumpSpeech, 1.0, JohnJuan)
+MYMOD(net.johnjuan.bumpspeech, BumpSpeech, 1.0, JohnJuan)
 
 struct CVector { float x, y, z; };
 struct CPool { uint8_t* objects; uint8_t* flags; int size; int firstFree; };
 
-static uintptr_t g_lib = 0;
+static void* g_lib = nullptr;
 static CPool** pPedPool = nullptr;
 static uint32_t* pTimeMs = nullptr;
 
@@ -65,7 +65,7 @@ static void SyncPlayerVoice(void* player, int model) {
     if(!SpeechInit) return;
 
     int oldType = PedType(player);
-    if(model != 0) SetPedType(player, 4); // Forca carregar a voz do NPC da skin
+    if(model != 0) SetPedType(player, 4);
     SpeechInit(speech, player);
     SetPedType(player, oldType);
 }
@@ -114,7 +114,7 @@ DECL_HOOKv(PlayerControlHook, void* player) {
     }
 }
 
-#define SYM(var, name) *(void**)(&var) = aml->GetSym(g_lib, name)
+#define SYM(var, name) *(uintptr_t*)(&var) = aml->GetSym(g_lib, name)
 
 extern "C" void OnModLoad() {
     g_lib = aml->GetLibHandle("libGTASA.so");
