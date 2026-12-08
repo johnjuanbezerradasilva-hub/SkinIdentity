@@ -1,263 +1,391 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
-#include <mod/config.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
+#include <math.h>
 
-MYMODCFG(local.skinfaction, SkinFaction, 1.0, user)
+MYMOD(net.johnjuan.npcpossession32, NPCPossession32, 1.0, JohnJuan)
 
-// ===================== AJUSTES (edite aqui) =====================
-// SUA SKIN, SUA FACCAO: a skin que voce usa define quem e amigo e quem e inimigo.
-// ETAPA 1 = so detecta a faccao da skin e avisa na tela
-// ETAPA 2 = + relacionamentos: sua gangue vira amiga, as outras te tratam como os Ballas tratam o CJ
-// ETAPA 3 = + recrutar membros da sua faccao (troca a checagem "e Grove?" pela sua gangue)
-#define STAGE     3
-// ================================================================
+struct CVector { float x, y, z; };
+struct Vec2 { float x, y; };
+struct CPool { uint8_t* objects; uint8_t* flags; int size; int firstFree; };
 
-#define OFF_MODEL    0x26
-#define OFF_PEDTYPE  0x59C
-#define MAX_MODELS   1000
-#define GANG_FIRST   7
-#define GANG_LAST    16
-#define T_PLAYER1    0
-#define T_BALLAS     7
-#define T_GROVE      8
+static void* g_lib = nullptr;
+static void* g_vtPlayerPed = nullptr;
+static void* g_vtCivPed = nullptr;
+static void* g_vtHate = nullptr;
+static void* g_vtDislike = nullptr;
 
-typedef unsigned (*GetAcq_t)(int acq, int type);
-typedef void     (*SetAcq_t)(int acq, int type, unsigned flag);
-typedef unsigned (*GetFlag_t)(int type);
-typedef uint8_t  (*IsAlive_t)(void* ped);
-typedef void     (*Help_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
+static void** pPlayers = nullptr;
+static CPool** pPedPool = nullptr;
+static CPool** pVehPool = nullptr;
+static uint32_t* pTimeMs = nullptr;
+static uint8_t* pRadarTrace = nullptr;
 
-static GetAcq_t   GetAcq;
-static SetAcq_t   SetAcq;
-static SetAcq_t   ClrAcq;
-static GetFlag_t  GetFlag;
-static IsAlive_t  IsAlive;
-static Help_t     SetHelpMessage;
-static uint32_t*  g_timeMs  = nullptr;
-static uint8_t**  g_pedPool = nullptr;
-static uintptr_t  g_base    = 0;
+static void* (*FindPlayerPed)(int) = nullptr;
+static bool  (*IsAlive)(void*) = nullptr;
+static void* (*GetPad)(int) = nullptr;
+static int   (*ScreenW)() = nullptr;
+static int   (*ScreenH)() = nullptr;
+static bool  (*IsTouchDown)(int) = nullptr;
+static Vec2  (*GetTouchPos)(int) = nullptr;
+static void  (*DrawHelpIcon)(const char*, float, float, float, int) = nullptr;
+static void  (*SetHelpMsg)(const char*, uint16_t*, bool, bool, bool, uint32_t) = nullptr;
+static void  (*SetAcq)(int, int, uint32_t) = nullptr;
+static void  (*ClearAcq)(int, int, uint32_t) = nullptr;
+static void* (*TaskNew)(uint32_t) = nullptr;
+static void  (*SetTask)(void*, void*, int, bool) = nullptr;
+static void* (*FindTask)(void*, int) = nullptr;
+static void  (*EnterCarCtor)(void*, void*) = nullptr;
+static void  (*DriveToCtor)(void*, void*, const CVector&, float, int, int, float, int) = nullptr;
+static void  (*LeaveCarCtor)(void*, void*, int, int, bool, bool) = nullptr;
+static void  (*KillPedCtor)(void*, void*, int, uint32_t, uint32_t, uint32_t, int) = nullptr;
+static void  (*GoToCtor)(void*, int, const CVector&, float, float, bool, bool) = nullptr;
+static void  (*JumpCtor)(void*, bool) = nullptr;
 
-static unsigned g_van[17][5];
-static bool     g_haveSnap  = false;
-static int      g_acqFriendly = -1;
-static int      g_acqRival    = -1;
+static void* g_realCJ = nullptr;
+static void* g_possessed = nullptr;
+static void* g_npcOrigVtbl = nullptr;
+static int   g_npcOrigType = 4;
+static void* g_npcOrigPlayerData = nullptr;
+static uint8_t g_npcExtraBak[0x34] = {};
 
-static int      g_modelType[MAX_MODELS];
-static int      g_applied   = -2;
-static uint32_t g_lastScan  = 0;
-static uint32_t g_lastTick  = 0;
-static void*    g_lastPlayer = nullptr;
-static bool     g_canPatch  = false;
+static bool g_autoCJ = false;
+static bool g_touchWasDown = false;
+static bool g_wantPossess = false;
+static bool g_wantAutoCJ = false;
+static uint32_t g_lastAutoMs = 0;
+static uint32_t g_lastJumpMs = 0;
+static CVector g_cjLastPos = {0, 0, 0};
 
-static const uint32_t kRecruitSites[6] = { 0x4c6254, 0x4c6358, 0x4c64c0, 0x4c7c22, 0x4c8582, 0x4c9d14 };
+static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
+static inline void SetPedType(void* p, int t) { *(int*)((uint8_t*)p + 0x59C) = t; }
+static inline void* Veh(void* p) { return *(void**)((uint8_t*)p + 0x590); }
+static inline float Health(void* p) { return *(float*)((uint8_t*)p + 0x544); }
+static inline void* TaskMgr(void* p) {
+    void* intel = *(void**)((uint8_t*)p + 0x440);
+    return intel ? (void*)((uint8_t*)intel + 4) : nullptr;
+}
+static inline CVector Pos(void* e) {
+    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
+    if(m) return *(CVector*)(m + 0x30);
+    return *(CVector*)((uint8_t*)e + 0x04);
+}
+static inline float Dist2(const CVector& a, const CVector& b) {
+    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx*dx + dy*dy + dz*dz;
+}
 
-static const char* FactionName(int t)
-{
-    switch(t)
-    {
-        case 7:  return "Ballas";
-        case 8:  return "Grove Street";
-        case 9:  return "Vagos";
-        case 10: return "Rifa";
-        case 11: return "Da Nang Boys";
-        case 12: return "Mafia";
-        case 13: return "Triads";
-        case 14: return "Aztecas";
-        case 15: return "Gangue 9";
-        case 16: return "Gangue 10";
-        default: return "nenhuma";
+static void ApplyFactionForType(int origType) {
+    if(!SetAcq || !ClearAcq) return;
+    if(origType == -1) { // CJ padrao (Grove)
+        ClearAcq(8, 4, 1); ClearAcq(8, 3, 1); SetAcq(8, 0, 1); SetAcq(8, 1, 1);
+        for(int t : {7, 9, 10, 11, 12, 13, 14}) {
+            ClearAcq(t, 0, 1); ClearAcq(t, 1, 1); SetAcq(t, 3, 1); SetAcq(t, 4, 1);
+        }
+        ClearAcq(6, 4, 1); ClearAcq(6, 3, 1);
+        return;
     }
-}
-
-static void Say(const char* txt)
-{
-    uint16_t wide[96];
-    int i = 0;
-    for(; txt[i] && i < 95; ++i) wide[i] = (uint16_t)(uint8_t)txt[i];
-    wide[i] = 0;
-    SetHelpMessage("SKFAC", wide, true, false, false, 3500);
-}
-
-static void Seed(int a, int b, int type) { for(int m = a; m <= b; ++m) g_modelType[m] = type; }
-static void SeedModels()
-{
-    Seed(102, 104, 7);
-    Seed(105, 107, 8);
-    Seed(269, 271, 8);
-    Seed(108, 110, 9);
-    Seed(173, 175, 10);
-    Seed(121, 123, 11);
-    Seed(117, 118, 13);
-    g_modelType[120] = 13;
-    Seed(114, 116, 14);
-}
-
-static int FactionOfModel(int model)
-{
-    if(model == 0) return T_GROVE;
-    if(model > 0 && model < MAX_MODELS) return g_modelType[model];
-    return 0;
-}
-
-static void Snapshot()
-{
-    for(int t = 0; t <= GANG_LAST; ++t) for(int a = 0; a < 5; ++a) g_van[t][a] = GetAcq(a, t);
-    unsigned P = GetFlag(T_PLAYER1), G2 = GetFlag(T_GROVE);
-    g_acqFriendly = -1; g_acqRival = -1;
-    for(int a = 0; a < 5; ++a) if(g_van[T_GROVE][a]  & P) g_acqFriendly = a;
-    for(int a = 0; a < 5; ++a) if(g_van[T_BALLAS][a] & P) g_acqRival = a;
-    if(g_acqRival < 0) for(int a = 0; a < 5; ++a) if(g_van[T_BALLAS][a] & G2) g_acqRival = a;
-    g_haveSnap = true;
-}
-
-#if STAGE >= 2
-static void RestoreVanilla()
-{
-    unsigned P = GetFlag(T_PLAYER1);
-    for(int t = GANG_FIRST; t <= GANG_LAST; ++t)
-    {
-        int home = -1;
-        for(int a = 0; a < 5; ++a) if(g_van[t][a] & P) home = a;
-        for(int a = 0; a < 5; ++a) ClrAcq(a, t, P);
-        if(home >= 0) SetAcq(home, t, P);
-    }
-}
-static void ApplyRelations(int faction)
-{
-    if(faction == 0 || faction == T_GROVE) { RestoreVanilla(); return; }
-    unsigned P = GetFlag(T_PLAYER1);
-    for(int t = GANG_FIRST; t <= GANG_LAST; ++t)
-    {
-        for(int a = 0; a < 5; ++a) ClrAcq(a, t, P);
-        if(t == faction) { if(g_acqFriendly >= 0) SetAcq(g_acqFriendly, t, P); }
-        else             { if(g_acqRival    >= 0) SetAcq(g_acqRival,    t, P); }
-    }
-}
-#endif
-
-#if STAGE >= 3
-static void PatchRecruit(int type)
-{
-    if(!g_canPatch) return;
-    for(int i = 0; i < 6; ++i)
-    {
-        uintptr_t a = g_base + kRecruitSites[i];
-        aml->Unprot(a, 2);
-        aml->Write8(a, (uint8_t)type);
-    }
-}
-#endif
-
-static void ApplyAll(int faction)
-{
-#if STAGE >= 2
-    ApplyRelations(faction);
-#endif
-#if STAGE >= 3
-    PatchRecruit((faction >= GANG_FIRST && faction <= GANG_LAST) ? faction : T_GROVE);
-#endif
-}
-
-static void Learn()
-{
-    uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
-    if(!pool) return;
-    uint8_t* objects = *(uint8_t**)(pool + 0);
-    uint8_t* flags   = *(uint8_t**)(pool + 4);
-    int size         = *(int*)(pool + 8);
-    if(!objects || !flags || size <= 0) return;
-    if(size > 140) size = 140;
-    for(int i = 0; i < size; ++i)
-    {
-        if(flags[i] & 0x80) continue;
-        uint8_t* p = objects + (size_t)i * 0x7CC;
-        int model = *(uint16_t*)(p + OFF_MODEL);
-        int type  = *(int*)(p + OFF_PEDTYPE);
-        if(model > 0 && model < MAX_MODELS && type >= GANG_FIRST && type <= GANG_LAST) g_modelType[model] = type;
-    }
-}
-
-DECL_HOOKv(PedType_Save)
-{
-#if STAGE >= 2
-    if(g_haveSnap) RestoreVanilla();
-#endif
-    PedType_Save();
-#if STAGE >= 2
-    if(g_haveSnap) ApplyRelations(g_applied);
-#endif
-}
-DECL_HOOKv(PedType_Load)
-{
-    PedType_Load();
-    g_applied = -2;
-}
-
-DECL_HOOKv(PlayerPed_ProcessControl, void* self)
-{
-    PlayerPed_ProcessControl(self);
-
-    uint32_t now = *g_timeMs;
-    if(self != g_lastPlayer || now < g_lastTick) { g_lastPlayer = self; g_applied = -2; g_lastScan = now; }
-    g_lastTick = now;
-
-    if(!g_haveSnap) Snapshot();
-
-    if(now - g_lastScan > 1000) { g_lastScan = now; Learn(); }
-
-    int model   = *(uint16_t*)((uint8_t*)self + OFF_MODEL);
-    int faction = FactionOfModel(model);
-    if(faction != g_applied)
-    {
-        bool first = (g_applied == -2);
-        g_applied = faction;
-        ApplyAll(faction);
-        if(!(first && faction == T_GROVE))
-        {
-            char msg[96];
-            if(faction == 0) snprintf(msg, sizeof(msg), "Skin %d: sem faccao.", model);
-            else             snprintf(msg, sizeof(msg), "Faccao: %s (skin %d)", FactionName(faction), model);
-            Say(msg);
+    for(int t = 6; t <= 14; ++t) {
+        if(t == origType) {
+            ClearAcq(t, 4, 1); ClearAcq(t, 3, 1); ClearAcq(t, 2, 1);
+            SetAcq(t, 0, 1); SetAcq(t, 1, 1);
+        } else if(origType >= 7 && origType <= 14 && t >= 7) {
+            ClearAcq(t, 0, 1); ClearAcq(t, 1, 1); ClearAcq(t, 2, 1);
+            SetAcq(t, 3, 1); SetAcq(t, 4, 1);
+        } else {
+            ClearAcq(t, 4, 1); ClearAcq(t, 3, 1);
         }
     }
 }
 
-extern "C" void OnModLoad()
-{
-    void* h = aml->GetLibHandle("libGTASA.so");
-    if(!h) return;
-    g_base = aml->GetLib("libGTASA.so");
+static void RestoreToCJ() {
+    if(!g_possessed || !g_realCJ || !pPlayers) return;
 
-    GetAcq  = (GetAcq_t)aml->GetSym(h, "_ZN8CPedType23GetPedTypeAcquaintancesEii");
-    SetAcq  = (SetAcq_t)aml->GetSym(h, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
-    ClrAcq  = (SetAcq_t)aml->GetSym(h, "_ZN8CPedType26ClearPedTypeAsAcquaintanceEiij");
-    GetFlag = (GetFlag_t)aml->GetSym(h, "_ZN8CPedType10GetPedFlagEi");
-    IsAlive = (IsAlive_t)aml->GetSym(h, "_ZNK4CPed7IsAliveEv");
-    SetHelpMessage = (Help_t)aml->GetSym(h, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
-    g_timeMs  = (uint32_t*)aml->GetSym(h, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    g_pedPool = (uint8_t**)aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
-    void* pc  = (void*)aml->GetSym(h, "_ZN10CPlayerPed14ProcessControlEv");
-    void* sv  = (void*)aml->GetSym(h, "_ZN8CPedType4SaveEv");
-    void* ld  = (void*)aml->GetSym(h, "_ZN8CPedType4LoadEv");
+    void* npc = g_possessed;
+    *(void**)npc = g_npcOrigVtbl;
+    SetPedType(npc, g_npcOrigType);
+    *(void**)((uint8_t*)npc + 0x444) = g_npcOrigPlayerData;
+    memcpy((uint8_t*)npc + 0x798, g_npcExtraBak, sizeof(g_npcExtraBak));
 
-    if(!GetAcq || !SetAcq || !ClrAcq || !GetFlag || !IsAlive || !SetHelpMessage || !g_timeMs ||
-       !g_pedPool || !pc || !sv || !ld || !g_base) return;
+    *(void**)g_realCJ = g_vtPlayerPed;
+    SetPedType(g_realCJ, 0);
+    *pPlayers = g_realCJ;
 
-#if STAGE >= 3
-    g_canPatch = true;
-    for(int i = 0; i < 6; ++i)
-    {
-        uintptr_t a = g_base + kRecruitSites[i];
-        uint8_t imm = aml->Read8(a), op = aml->Read8(a + 1);
-        if(imm != 8 || (op != 0x28 && op != 0x29)) g_canPatch = false;
+    g_possessed = nullptr;
+    g_npcOrigVtbl = nullptr;
+    g_autoCJ = false;
+    ApplyFactionForType(-1);
+    if(SetHelpMsg) SetHelpMsg("Controle restaurado para CJ", nullptr, true, false, false, 0);
+}
+
+static void PossessNPC(void* npc) {
+    if(!npc || !pPlayers || npc == g_realCJ) return;
+    if(g_possessed) RestoreToCJ();
+
+    g_realCJ = *pPlayers;
+    g_possessed = npc;
+    g_npcOrigVtbl = *(void**)npc;
+    g_npcOrigType = PedType(npc);
+    g_npcOrigPlayerData = *(void**)((uint8_t*)npc + 0x444);
+    memcpy(g_npcExtraBak, (uint8_t*)npc + 0x798, sizeof(g_npcExtraBak));
+
+    // Copia CPlayerData e campos extras de CPlayerPed para evitar crash ao correr/atirar
+    *(void**)((uint8_t*)npc + 0x444) = *(void**)((uint8_t*)g_realCJ + 0x444);
+    memcpy((uint8_t*)npc + 0x798, (uint8_t*)g_realCJ + 0x798, sizeof(g_npcExtraBak));
+    *(void**)npc = g_vtPlayerPed;
+    SetPedType(npc, 0);
+
+    // CJ real fica no mundo como Ped autonomo
+    *(void**)g_realCJ = g_vtCivPed;
+    SetPedType(g_realCJ, 8);
+    *pPlayers = npc;
+
+    ApplyFactionForType(g_npcOrigType);
+    if(SetHelpMsg) SetHelpMsg("NPC possuido!", nullptr, true, false, false, 0);
+}
+
+static void* FindNearestNPC(void* self, float maxDist) {
+    if(!pPedPool || !*pPedPool) return nullptr;
+    CPool* pool = *pPedPool;
+    CVector sp = Pos(self);
+    void* best = nullptr;
+    float bestD2 = maxDist * maxDist;
+    for(int i = 0; i < pool->size; ++i) {
+        if(pool->flags[i] & 0x80) continue;
+        void* p = pool->objects + i * 0x7CC;
+        if(p == self || p == g_realCJ || !IsAlive(p) || Veh(p)) continue;
+        float d2 = Dist2(sp, Pos(p));
+        if(d2 < bestD2) { bestD2 = d2; best = p; }
     }
-#endif
+    return best;
+}
 
-    SeedModels();
-    HOOKSYM(PedType_Save, h, "_ZN8CPedType4SaveEv");
-    HOOKSYM(PedType_Load, h, "_ZN8CPedType4LoadEv");
-    HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
+static void UpdateAutoCJ(uint32_t now) {
+    if(!g_autoCJ || !g_possessed || !g_realCJ || !IsAlive(g_realCJ)) return;
+    if(now - g_lastAutoMs < 600) return;
+    g_lastAutoMs = now;
+
+    void* tm = TaskMgr(g_realCJ);
+    if(!tm || !pRadarTrace) return;
+
+    CVector cpos = Pos(g_realCJ);
+    // 1. Checa inimigo atacando o CJ
+    if(pPedPool && *pPedPool) {
+        CPool* pp = *pPedPool;
+        for(int i = 0; i < pp->size; ++i) {
+            if(pp->flags[i] & 0x80) continue;
+            void* e = pp->objects + i * 0x7CC;
+            if(e == g_realCJ || e == g_possessed || !IsAlive(e)) continue;
+            void* etm = TaskMgr(e);
+            if(etm && (FindTask(etm, 1000) || FindTask(etm, 1002)) && Dist2(cpos, Pos(e)) < 625.0f) {
+                if(!FindTask(tm, 1000) && !FindTask(tm, 1002)) {
+                    void* t = TaskNew(0x48);
+                    if(t) { KillPedCtor(t, e, 0, 0, 0, 0, 0); SetTask(tm, t, 3, false); }
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. Procura marcador de missao ativo no radar
+    bool hasBlip = false;
+    CVector dst = {0, 0, 0};
+    for(int i = 0; i < 250; ++i) {
+        uint8_t* tr = pRadarTrace + i * 0x28;
+        uint8_t spr = *(tr + 0x24);
+        uint8_t disp = *(tr + 0x25);
+        uint8_t btype = *(tr + 0x26);
+        if(btype != 0 && disp != 0 && spr != 41) {
+            CVector p = *(CVector*)(tr + 0x08);
+            if(p.x != 0.0f || p.y != 0.0f) { dst = p; hasBlip = true; break; }
+        }
+    }
+    if(!hasBlip) return;
+
+    float d2 = Dist2(cpos, dst);
+    void* car = Veh(g_realCJ);
+
+    if(d2 > 1600.0f) { // > 40m: rouba carro e dirige
+        if(!car && pVehPool && *pVehPool && !FindTask(tm, 700)) {
+            CPool* vp = *pVehPool;
+            void* bestCar = nullptr;
+            float bestD2 = 1225.0f;
+            for(int i = 0; i < vp->size; ++i) {
+                if(vp->flags[i] & 0x80) continue;
+                void* v = vp->objects + i * 0xA2C;
+                float vd2 = Dist2(cpos, Pos(v));
+                if(vd2 < bestD2) { bestD2 = vd2; bestCar = v; }
+            }
+            if(bestCar) {
+                void* t = TaskNew(0x28);
+                if(t) { EnterCarCtor(t, bestCar); SetTask(tm, t, 3, false); }
+            }
+        } else if(car) {
+            void* t = TaskNew(0x40);
+            if(t) { DriveToCtor(t, car, dst, 26.0f, 0, -1, 8.0f, 0); SetTask(tm, t, 3, false); }
+        }
+    } else if(d2 <= 144.0f && car) { // Chegou: sai do carro
+        void* t = TaskNew(0x28);
+        if(t) { LeaveCarCtor(t, car, 0, 0, true, false); SetTask(tm, t, 3, false); }
+    } else if(!car) {
+        if(Dist2(cpos, g_cjLastPos) < 0.04f && now - g_lastJumpMs > 1800) {
+            g_lastJumpMs = now;
+            void* t = TaskNew(0x20);
+            if(t) { JumpCtor(t, false); SetTask(tm, t, 3, false); }
+        } else {
+            void* t = TaskNew(0x38);
+            if(t) { GoToCtor(t, 4, dst, 1.5f, 1.0f, false, false); SetTask(tm, t, 3, false); }
+        }
+    }
+    g_cjLastPos = cpos;
+}
+
+DECL_HOOKv(DrawAllHook, bool b) {
+    DrawAllHook(b);
+    if(!pPlayers || !*pPlayers || !ScreenW || !ScreenH || !DrawHelpIcon) return;
+
+    void* player = *pPlayers;
+    float W = (float)ScreenW(), H = (float)ScreenH();
+    float bx = W * 0.86f, by = H * 0.36f;
+    float px = W * 0.86f, py = H * 0.52f;
+
+    bool showPossess = (g_possessed != nullptr) || (FindNearestNPC(player, 5.0f) != nullptr);
+    bool showPlus = (g_possessed != nullptr && g_realCJ && IsAlive(g_realCJ) && Dist2(Pos(player), Pos(g_realCJ)) <= 25.0f);
+
+    if(showPossess) DrawHelpIcon("hud_swapgun", bx, by, 1.15f, 225);
+    if(showPlus) DrawHelpIcon("hud_plus", px, py, 1.15f, g_autoCJ ? 255 : 160);
+
+    bool downNow = false;
+    for(int f = 0; f < 3; ++f) {
+        if(IsTouchDown && IsTouchDown(f)) {
+            downNow = true;
+            if(!g_touchWasDown && GetTouchPos) {
+                Vec2 tp = GetTouchPos(f);
+                if(showPossess && fabsf(tp.x - bx) < 55.0f && fabsf(tp.y - by) < 55.0f) g_wantPossess = true;
+                else if(showPlus && fabsf(tp.x - px) < 55.0f && fabsf(tp.y - py) < 55.0f) g_wantAutoCJ = true;
+            }
+            break;
+        }
+    }
+    g_touchWasDown = downNow;
+}
+
+DECL_HOOKv(DrawRecruitTriangleHook, void* player) {
+    int oldT = g_realCJ ? PedType(g_realCJ) : 0;
+    if(g_possessed && g_realCJ) SetPedType(g_realCJ, 8);
+    DrawRecruitTriangleHook(player);
+    if(g_possessed && g_realCJ) SetPedType(g_realCJ, oldT);
+}
+
+DECL_HOOKv(ProcessGroupHook, void* player, void* pad) {
+    int oldT = g_realCJ ? PedType(g_realCJ) : 0;
+    if(g_possessed && g_realCJ) SetPedType(g_realCJ, 8);
+    ProcessGroupHook(player, pad);
+    if(g_possessed && g_realCJ) SetPedType(g_realCJ, oldT);
+}
+
+DECL_HOOK(bool, AcqAffectsPedHook, void* ev, void* ped) {
+    if(ev && ped && g_possessed) {
+        void* vtbl = *(void**)ev;
+        void* src = *(void**)((uint8_t*)ev + 0x0C);
+        if(vtbl == g_vtHate || vtbl == g_vtDislike) {
+            if(ped == g_realCJ && src == g_possessed) return false;
+            if(src == g_possessed && PedType(ped) == g_npcOrigType) return false;
+        }
+    }
+    return AcqAffectsPedHook(ev, ped);
+}
+
+DECL_HOOKv(KillPlayerHook, void* info) {
+    if(g_possessed) { RestoreToCJ(); return; }
+    KillPlayerHook(info);
+}
+
+DECL_HOOKv(BeforeSaveHook) {
+    if(g_possessed) RestoreToCJ();
+    BeforeSaveHook();
+}
+
+DECL_HOOK(bool, GenericSaveHook, int slot) {
+    if(g_possessed) RestoreToCJ();
+    return GenericSaveHook(slot);
+}
+
+DECL_HOOKv(PlayerControlHook, void* player) {
+    if(g_possessed && (!IsAlive(g_possessed) || Health(g_possessed) <= 0.0f)) {
+        RestoreToCJ();
+        player = *pPlayers;
+    }
+
+    PlayerControlHook(player);
+    if(!player || !pTimeMs) return;
+
+    if(g_wantPossess) {
+        g_wantPossess = false;
+        if(!g_possessed) {
+            void* npc = FindNearestNPC(player, 5.0f);
+            if(npc) PossessNPC(npc);
+        } else {
+            void* other = FindNearestNPC(player, 3.5f);
+            if(other) PossessNPC(other);
+            else RestoreToCJ();
+        }
+    }
+
+    if(g_wantAutoCJ) {
+        g_wantAutoCJ = false;
+        g_autoCJ = !g_autoCJ;
+        if(SetHelpMsg) SetHelpMsg(g_autoCJ ? "CJ Autonomo: ATIVADO" : "CJ Autonomo: DESATIVADO", nullptr, true, false, false, 0);
+    }
+
+    UpdateAutoCJ(*pTimeMs);
+}
+
+#define SYM(var, name) *(uintptr_t*)(&var) = aml->GetSym(g_lib, name)
+
+extern "C" void OnModLoad() {
+    g_lib = aml->GetLibHandle("libGTASA.so");
+    if(!g_lib) return;
+
+    g_vtPlayerPed = (void*)(aml->GetSym(g_lib, "_ZTV10CPlayerPed") + 8);
+    g_vtCivPed = (void*)(aml->GetSym(g_lib, "_ZTV12CCivilianPed") + 8);
+    g_vtHate = (void*)(aml->GetSym(g_lib, "_ZTV25CEventAcquaintancePedHate") + 8);
+    g_vtDislike = (void*)(aml->GetSym(g_lib, "_ZTV28CEventAcquaintancePedDislike") + 8);
+
+    SYM(pPlayers, "_ZN6CWorld7PlayersE");
+    SYM(pPedPool, "_ZN6CPools11ms_pPedPoolE");
+    SYM(pVehPool, "_ZN6CPools15ms_pVehiclePoolE");
+    SYM(pTimeMs, "_ZN6CTimer22m_snTimeInMillisecondsE");
+    SYM(pRadarTrace, "_ZN6CRadar13ms_RadarTraceE");
+
+    SYM(FindPlayerPed, "_Z13FindPlayerPedi");
+    SYM(IsAlive, "_ZNK4CPed7IsAliveEv");
+    SYM(GetPad, "_ZN4CPad6GetPadEi");
+    SYM(ScreenW, "_Z17OS_ScreenGetWidthv");
+    SYM(ScreenH, "_Z18OS_ScreenGetHeightv");
+    SYM(IsTouchDown, "_ZN15CTouchInterface11IsTouchDownEi");
+    SYM(GetTouchPos, "_ZN15CTouchInterface16GetTouchPositionEi");
+    SYM(DrawHelpIcon, "_ZN15CTouchInterface12DrawHelpIconEPKcfffi");
+    SYM(SetHelpMsg, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
+    SYM(SetAcq, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
+    SYM(ClearAcq, "_ZN8CPedType26ClearPedTypeAsAcquaintanceEiij");
+    SYM(TaskNew, "_ZN5CTasknwEj");
+    SYM(SetTask, "_ZN12CTaskManager7SetTaskEP5CTaskib");
+    SYM(FindTask, "_ZNK12CTaskManager20FindActiveTaskByTypeEi");
+    SYM(EnterCarCtor, "_ZN28CTaskComplexEnterCarAsDriverC1EP8CVehicle");
+    SYM(DriveToCtor, "_ZN24CTaskComplexDriveToPointC1EP8CVehicleRK7CVectorfiifi");
+    SYM(LeaveCarCtor, "_ZN20CTaskComplexLeaveCarC1EP8CVehicleiibb");
+    SYM(KillPedCtor, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
+    SYM(GoToCtor, "_ZN34CTaskComplexGoToPointAndStandStillC1EiRK7CVectorffbb");
+    SYM(JumpCtor, "_ZN15CTaskSimpleJumpC1Eb");
+
+    HOOKSYM(DrawAllHook, g_lib, "_ZN15CTouchInterface7DrawAllEb");
+    HOOKSYM(DrawRecruitTriangleHook, g_lib, "_ZNK10CPlayerPed30DrawTriangleForMouseRecruitPedEv");
+    HOOKSYM(ProcessGroupHook, g_lib, "_ZN10CPlayerPed21ProcessGroupBehaviourEP4CPad");
+    HOOKSYM(AcqAffectsPedHook, g_lib, "_ZNK21CEventAcquaintancePed10AffectsPedEP4CPed");
+    HOOKSYM(KillPlayerHook, g_lib, "_ZN11CPlayerInfo10KillPlayerEv");
+    HOOKSYM(BeforeSaveHook, g_lib, "_ZN19CGenericGameStorage29DoGameSpecificStuffBeforeSaveEv");
+    HOOKSYM(GenericSaveHook, g_lib, "_ZN19CGenericGameStorage11GenericSaveEi");
+    HOOKSYM(PlayerControlHook, g_lib, "_ZN10CPlayerPed14ProcessControlEv");
 }
