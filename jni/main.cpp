@@ -60,7 +60,7 @@ static void LoadConfigIni()
 DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bSpeak)
 {
     ComputeDamageResponse(self, ped, response, bSpeak);
-    if (!ped) return;
+    if (!ped || !response) return;
 
     void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
     bool isCJ = (ped == cj);
@@ -75,7 +75,8 @@ DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bS
 
 static void KillOccupant(void* ped, void* cj)
 {
-    if (!ped) return;
+    if (!ped || (uintptr_t)ped < 0x10000) return;
+    if ((*(uint8_t*)((uintptr_t)ped + 0x3A) & 7) != 3) return; // Garante que eh CPed
 
     float* health = (float*)((uintptr_t)ped + 0x544);
     if (*health <= 0.0f) return;
@@ -96,7 +97,7 @@ static void KillOccupant(void* ped, void* cj)
         *health = 0.0f;
         *(float*)((uintptr_t)ped + 0x54C) = 0.0f;
         void* intel = *(void**)((uintptr_t)ped + 0x440);
-        if (intel && CPedIntelligence__ClearTasks)
+        if (intel && (uintptr_t)intel > 0x10000 && CPedIntelligence__ClearTasks)
         {
             CPedIntelligence__ClearTasks(intel, true, true);
         }
@@ -105,7 +106,9 @@ static void KillOccupant(void* ped, void* cj)
 
 static void HandleVehicleCrash(void* veh, float impulse, int weapon)
 {
-    if (!veh || !g_CarCrashOneHit || (!g_AffectCJ && !g_AffectNPCs)) return;
+    if (!veh || (uintptr_t)veh < 0x10000) return;
+    if ((*(uint8_t*)((uintptr_t)veh + 0x3A) & 7) != 2) return; // Garante que eh CVehicle
+    if (!g_CarCrashOneHit || (!g_AffectCJ && !g_AffectNPCs)) return;
     if (impulse < g_CrashImpulseMin) return;
 
     // Ignora disparos de armas contra o carro (22..42)
@@ -116,7 +119,7 @@ static void HandleVehicleCrash(void* veh, float impulse, int weapon)
     void* driver = *(void**)((uintptr_t)veh + 0x464);
     KillOccupant(driver, cj);
 
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 7; ++i)
     {
         void* passenger = *(void**)((uintptr_t)veh + 0x468 + 4 * i);
         if (passenger) KillOccupant(passenger, cj);
@@ -147,7 +150,12 @@ extern "C" void OnModLoad()
     SET_TO(CPlayerInfo__KillPlayer, aml->GetSym(lib, "_ZN11CPlayerInfo10KillPlayerEv"));
     SET_TO(CPedIntelligence__ClearTasks, aml->GetSym(lib, "_ZN16CPedIntelligence10ClearTasksEbb"));
 
-    HOOKPLT(ComputeDamageResponse, aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"));
-    HOOKPLT(CAutomobile_VehicleDamage, aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
-    HOOKPLT(CBike_VehicleDamage, aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
+    void* addrDamage = aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    if (addrDamage) HOOK(ComputeDamageResponse, addrDamage);
+
+    void* addrAuto = aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    if (addrAuto) HOOK(CAutomobile_VehicleDamage, addrAuto);
+
+    void* addrBike = aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    if (addrBike) HOOK(CBike_VehicleDamage, addrBike);
 }
