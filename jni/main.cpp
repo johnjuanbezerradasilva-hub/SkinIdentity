@@ -1,105 +1,117 @@
 #include <mod/amlmod.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <mod/logger.h>
+#include <mod/config.h>
+#include <cstdint>
 
-MYMOD(local.onehitonekill, OneHitOneKill, 1.2, user)
+MYMODCFG(net.gtasa.onehitonekill, OneHitOneKill, 1.3, Gemini)
 
-static void* g_lib = nullptr;
-#define SYM(var, name) *(uintptr_t*)(&var) = aml->GetSym(g_lib, name)
+static bool g_AffectCJ = true;
+static bool g_AffectNPCs = true;
+static bool g_CarCrashOneHit = true;
+static float g_CrashImpulseMin = 0.25f;
 
-static const char* INI_PATH = "/sdcard/Android_unprotected/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini";
+static void* (*FindPlayerPed)(int playerId) = nullptr;
+static void* CWorld__Players = nullptr;
+static void (*CPlayerInfo__KillPlayer)(void* playerInfo) = nullptr;
+static void (*CPedIntelligence__ClearTasks)(void* intel, bool bFirst, bool bSecond) = nullptr;
 
-static bool  g_affectCJ        = true;
-static bool  g_affectNPCs      = true;
-static bool  g_carCrashOneHit  = true;
-static float g_crashImpulseMin = 4.0f;
-
-static void LoadConfig()
+DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bSpeak)
 {
-    FILE* f = fopen(INI_PATH, "r");
-    if(!f)
+    ComputeDamageResponse(self, ped, response, bSpeak);
+    if (!ped) return;
+
+    void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
+    bool isCJ = (ped == cj);
+
+    if ((isCJ && g_AffectCJ) || (!isCJ && g_AffectNPCs))
     {
-        f = fopen(INI_PATH, "w");
-        if(f)
+        *(float*)((uintptr_t)response + 0x00) = 9999.0f; // m_fDamageHealth
+        *(uint8_t*)((uintptr_t)response + 0x0D) = 1;     // m_bHealthZero
+        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;        // m_fArmour
+    }
+}
+
+static void KillOccupant(void* ped, void* cj)
+{
+    if (!ped) return;
+
+    float* health = (float*)((uintptr_t)ped + 0x544);
+    if (*health <= 0.0f) return;
+
+    if (ped == cj)
+    {
+        if (!g_AffectCJ) return;
+        *health = 0.0f;
+        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;
+        if (CPlayerInfo__KillPlayer && CWorld__Players)
         {
-            fprintf(f, "[OneHitOneKill]\nAffectCJ=1\nAffectNPCs=1\nCarCrashOneHit=1\nCrashImpulseMin=4.0\n");
-            fclose(f);
+            CPlayerInfo__KillPlayer(CWorld__Players);
         }
-        return;
     }
-
-    char line[128];
-    while(fgets(line, sizeof(line), f))
+    else
     {
-        if(line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
-        int val = 0;
-        float fval = 0.0f;
-        if(sscanf(line, "AffectCJ=%d", &val) == 1) g_affectCJ = (val != 0);
-        else if(sscanf(line, "AffectNPCs=%d", &val) == 1) g_affectNPCs = (val != 0);
-        else if(sscanf(line, "CarCrashOneHit=%d", &val) == 1) g_carCrashOneHit = (val != 0);
-        else if(sscanf(line, "CrashImpulseMin=%f", &fval) == 1 && fval > 0.0f) g_crashImpulseMin = fval;
+        if (!g_AffectNPCs) return;
+        *health = 0.0f;
+        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;
+        void* intel = *(void**)((uintptr_t)ped + 0x440);
+        if (intel && CPedIntelligence__ClearTasks)
+        {
+            CPedIntelligence__ClearTasks(intel, true, true);
+        }
     }
-    fclose(f);
 }
 
-static bool ShouldAffect(void* ped)
+static void HandleVehicleCrash(void* veh, float impulse, int weapon)
 {
-    if(!ped) return false;
-    int pt = *(int*)((uint8_t*)ped + 0x59C);
-    if(pt == 0) return g_affectCJ;
-    return g_affectNPCs;
-}
+    if (!veh || !g_CarCrashOneHit || (!g_AffectCJ && !g_AffectNPCs)) return;
+    if (impulse < g_CrashImpulseMin) return;
 
-static void KillVehicleOccupants(void* veh)
-{
-    if(!veh) return;
-    uint8_t* v = (uint8_t*)veh;
-    void* drv = *(void**)(v + 0x464);
-    if(ShouldAffect(drv)) *(float*)((uint8_t*)drv + 0x544) = 0.0f;
+    // Ignora disparos de armas contra o carro (22..42)
+    if (weapon >= 22 && weapon <= 42) return;
 
-    for(int i = 0; i < 8; ++i)
+    void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
+
+    void* driver = *(void**)((uintptr_t)veh + 0x464);
+    KillOccupant(driver, cj);
+
+    for (int i = 0; i < 8; ++i)
     {
-        void* pass = *(void**)(v + 0x468 + 4 * i);
-        if(ShouldAffect(pass)) *(float*)((uint8_t*)pass + 0x544) = 0.0f;
+        void* passenger = *(void**)((uintptr_t)veh + 0x468 + 4 * i);
+        if (passenger) KillOccupant(passenger, cj);
     }
 }
 
-DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool bUnk)
+DECL_HOOKv(CAutomobile_VehicleDamage, void* self, float impulse, uint16_t damagedPiece, void* pEntity, void* pVec1, void* pVec2, int weapon)
 {
-    ComputeDamageResponse(self, victim, dmgResp, bUnk);
-
-    if(!ShouldAffect(victim) || !dmgResp) return;
-    *(float*)((uint8_t*)dmgResp + 0x00) = 9999.0f; // m_fDamageHealth
-    *(uint8_t*)((uint8_t*)dmgResp + 0x0D) = 1;     // m_bHealthZero
-    *(float*)((uint8_t*)victim + 0x544) = 0.0f;    // m_fHealth
+    CAutomobile_VehicleDamage(self, impulse, damagedPiece, pEntity, pVec1, pVec2, weapon);
+    HandleVehicleCrash(self, impulse, weapon);
 }
 
-DECL_HOOKv(Automobile_VehicleDamage, void* self, float impulse, uint16_t piece, void* inflictor, void* hitPos, void* dir, int weap)
+DECL_HOOKv(CBike_VehicleDamage, void* self, float impulse, uint16_t damagedPiece, void* pEntity, void* pVec1, void* pVec2, int weapon)
 {
-    Automobile_VehicleDamage(self, impulse, piece, inflictor, hitPos, dir, weap);
-
-    if(g_carCrashOneHit && impulse >= g_crashImpulseMin)
-        KillVehicleOccupants(self);
-}
-
-DECL_HOOKv(Bike_VehicleDamage, void* self, float impulse, uint16_t piece, void* inflictor, void* hitPos, void* dir, int weap)
-{
-    Bike_VehicleDamage(self, impulse, piece, inflictor, hitPos, dir, weap);
-
-    if(g_carCrashOneHit && impulse >= g_crashImpulseMin)
-        KillVehicleOccupants(self);
+    CBike_VehicleDamage(self, impulse, damagedPiece, pEntity, pVec1, pVec2, weapon);
+    HandleVehicleCrash(self, impulse, weapon);
 }
 
 extern "C" void OnModLoad()
 {
-    LoadConfig();
+    logger->SetTag("OneHitOneKill");
 
-    g_lib = aml->GetLibHandle("libGTASA.so");
-    if(!g_lib) return;
+    g_AffectCJ        = cfg->Bind("AffectCJ", 1, "Settings")->GetInt() != 0;
+    g_AffectNPCs      = cfg->Bind("AffectNPCs", 1, "Settings")->GetInt() != 0;
+    g_CarCrashOneHit  = cfg->Bind("CarCrashOneHit", 1, "Settings")->GetInt() != 0;
+    g_CrashImpulseMin = cfg->Bind("CrashImpulseMin", 0.25f, "Settings")->GetFloat();
+    cfg->Save();
 
-    HOOK(ComputeDamageResponse,    aml->GetSym(g_lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"));
-    HOOK(Automobile_VehicleDamage, aml->GetSym(g_lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
-    HOOK(Bike_VehicleDamage,       aml->GetSym(g_lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
+    void* lib = aml->GetLibHandle("libGTASA.so");
+    if (!lib) return;
+
+    SET_TO(FindPlayerPed, aml->GetSym(lib, "_Z13FindPlayerPedi"));
+    SET_TO(CWorld__Players, aml->GetSym(lib, "_ZN6CWorld7PlayersE"));
+    SET_TO(CPlayerInfo__KillPlayer, aml->GetSym(lib, "_ZN11CPlayerInfo10KillPlayerEv"));
+    SET_TO(CPedIntelligence__ClearTasks, aml->GetSym(lib, "_ZN16CPedIntelligence10ClearTasksEbb"));
+
+    HOOKPLT(ComputeDamageResponse, aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"));
+    HOOKPLT(CAutomobile_VehicleDamage, aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
+    HOOKPLT(CBike_VehicleDamage, aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
 }
