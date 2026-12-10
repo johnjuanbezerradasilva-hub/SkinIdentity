@@ -1,9 +1,11 @@
 #include <mod/amlmod.h>
-#include <mod/logger.h>
-#include <mod/config.h>
+#include <android/log.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
-MYMODCFG(net.gtasa.onehitonekill, OneHitOneKill, 1.3, Gemini)
+MYMOD(net.gtasa.onehitonekill, OneHitOneKill, 1.3, Gemini)
 
 static bool g_AffectCJ = true;
 static bool g_AffectNPCs = true;
@@ -14,6 +16,46 @@ static void* (*FindPlayerPed)(int playerId) = nullptr;
 static void* CWorld__Players = nullptr;
 static void (*CPlayerInfo__KillPlayer)(void* playerInfo) = nullptr;
 static void (*CPedIntelligence__ClearTasks)(void* intel, bool bFirst, bool bSecond) = nullptr;
+
+static void LoadConfigIni()
+{
+    const char* paths[] = {
+        "/sdcard/Android_unprotected/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini",
+        "/sdcard/Android/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini"
+    };
+
+    FILE* f = nullptr;
+    for (int i = 0; i < 2; ++i)
+    {
+        f = fopen(paths[i], "r");
+        if (f) break;
+    }
+
+    if (!f)
+    {
+        __android_log_print(ANDROID_LOG_INFO, "OneHitOneKill", "INI nao encontrado, usando padrao.");
+        return;
+    }
+
+    char line[256];
+    while (fgets(line, sizeof(line), f))
+    {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == ';' || *p == '#' || *p == '[') continue;
+
+        char key[64] = {0};
+        char val[64] = {0};
+        if (sscanf(p, "%63[^= \t]%*[ \t]=%*[ \t]%63[^\r\n \t;]", key, val) == 2)
+        {
+            if (strcmp(key, "AffectCJ") == 0) g_AffectCJ = (atoi(val) != 0);
+            else if (strcmp(key, "AffectNPCs") == 0) g_AffectNPCs = (atoi(val) != 0);
+            else if (strcmp(key, "CarCrashOneHit") == 0) g_CarCrashOneHit = (atoi(val) != 0);
+            else if (strcmp(key, "CrashImpulseMin") == 0) g_CrashImpulseMin = (float)atof(val);
+        }
+    }
+    fclose(f);
+}
 
 DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bSpeak)
 {
@@ -95,13 +137,7 @@ DECL_HOOKv(CBike_VehicleDamage, void* self, float impulse, uint16_t damagedPiece
 
 extern "C" void OnModLoad()
 {
-    logger->SetTag("OneHitOneKill");
-
-    g_AffectCJ        = cfg->Bind("AffectCJ", 1, "Settings")->GetInt() != 0;
-    g_AffectNPCs      = cfg->Bind("AffectNPCs", 1, "Settings")->GetInt() != 0;
-    g_CarCrashOneHit  = cfg->Bind("CarCrashOneHit", 1, "Settings")->GetInt() != 0;
-    g_CrashImpulseMin = cfg->Bind("CrashImpulseMin", 0.25f, "Settings")->GetFloat();
-    cfg->Save();
+    LoadConfigIni();
 
     void* lib = aml->GetLibHandle("libGTASA.so");
     if (!lib) return;
