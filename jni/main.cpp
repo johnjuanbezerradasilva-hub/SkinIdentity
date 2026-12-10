@@ -150,12 +150,12 @@ extern "C" void OnModLoad()
     SET_TO(CPlayerInfo__KillPlayer, aml->GetSym(lib, "_ZN11CPlayerInfo10KillPlayerEv"));
     SET_TO(CPedIntelligence__ClearTasks, aml->GetSym(lib, "_ZN16CPedIntelligence10ClearTasksEbb"));
 
-    void* addrDamage = aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    uintptr_t addrDamage = aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
     if (addrDamage) HOOK(ComputeDamageResponse, addrDamage);
 
-    void* addrAuto = aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    uintptr_t addrAuto = aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
     if (addrAuto) HOOK(CAutomobile_VehicleDamage, addrAuto);
 
-    void* addrBike = aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    uintptr_t addrBike = aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
     if (addrBike) HOOK(CBike_VehicleDamage, addrBike);
 }
