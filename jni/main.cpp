@@ -59,24 +59,25 @@ static void LoadConfigIni()
 
 DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bSpeak)
 {
-    ComputeDamageResponse(self, ped, response, bSpeak);
-    if (!ped || !response) return;
-
-    void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
-    bool isCJ = (ped == cj);
-
-    if ((isCJ && g_AffectCJ) || (!isCJ && g_AffectNPCs))
+    if (self && ped)
     {
-        *(float*)((uintptr_t)response + 0x00) = 9999.0f; // m_fDamageHealth
-        *(uint8_t*)((uintptr_t)response + 0x0D) = 1;     // m_bHealthZero
-        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;        // m_fArmour
+        void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
+        bool isCJ = (ped == cj);
+
+        if ((isCJ && g_AffectCJ) || (!isCJ && g_AffectNPCs))
+        {
+            *(float*)((uintptr_t)self + 0x04) = 9999.0f; // m_fDamageFactor antes do calculo
+            *(float*)((uintptr_t)ped + 0x54C) = 0.0f;   // m_fArmour = 0
+        }
     }
+
+    ComputeDamageResponse(self, ped, response, bSpeak);
 }
 
 static void KillOccupant(void* ped, void* cj)
 {
     if (!ped || (uintptr_t)ped < 0x10000) return;
-    if ((*(uint8_t*)((uintptr_t)ped + 0x3A) & 7) != 3) return; // Garante que eh CPed
+    if ((*(uint8_t*)((uintptr_t)ped + 0x3A) & 7) != 3) return;
 
     float* health = (float*)((uintptr_t)ped + 0x544);
     if (*health <= 0.0f) return;
@@ -107,7 +108,7 @@ static void KillOccupant(void* ped, void* cj)
 static void HandleVehicleCrash(void* veh, float impulse, int weapon)
 {
     if (!veh || (uintptr_t)veh < 0x10000) return;
-    if ((*(uint8_t*)((uintptr_t)veh + 0x3A) & 7) != 2) return; // Garante que eh CVehicle
+    if ((*(uint8_t*)((uintptr_t)veh + 0x3A) & 7) != 2) return;
     if (!g_CarCrashOneHit || (!g_AffectCJ && !g_AffectNPCs)) return;
     if (impulse < g_CrashImpulseMin) return;
 
