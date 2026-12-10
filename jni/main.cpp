@@ -1,87 +1,105 @@
 #include <mod/amlmod.h>
-#include <mod/logger.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
+#include <string.h>
 
-MYMOD(net.johnjuan.rioteffects, RiotEffects, 1.1, JohnJuan)
-
-struct CVector { float x, y, z; };
-struct CPool { uint8_t* objects; uint8_t* flags; int size; int firstFree; };
+MYMOD(local.onehitonekill, OneHitOneKill, 1.2, user)
 
 static void* g_lib = nullptr;
-static CPool** pVehPool = nullptr;
-static uint32_t* pTimeMs = nullptr;
-static void* pFireMgr = nullptr;
-
-static float (*FindGroundZ)(float, float) = nullptr;
-static void  (*StartFire)(void*, const CVector&, void*, float, uint8_t, int8_t, int) = nullptr;
-static bool  (*AddExplosion)(void*, void*, int, CVector, uint32_t, uint8_t, float, uint8_t) = nullptr;
-
-static uint32_t g_lastFireMs = 0;
-static uint32_t g_lastBoomMs = 0;
-
-static inline void* Veh(void* p) { return *(void**)((uint8_t*)p + 0x590); }
-static inline CVector Pos(void* e) {
-    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
-    if(m) return *(CVector*)(m + 0x30);
-    return *(CVector*)((uint8_t*)e + 0x04);
-}
-static inline float Dist2(const CVector& a, const CVector& b) {
-    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return dx*dx + dy*dy + dz*dz;
-}
-
-DECL_HOOKv(PlayerControlHook, void* player) {
-    PlayerControlHook(player);
-    if(!player || !pTimeMs) return;
-
-    uint32_t now = *pTimeMs;
-    CVector pPos = Pos(player);
-
-    // Casas / estruturas proximas pegando fogo
-    if(pFireMgr && StartFire && FindGroundZ && now - g_lastFireMs >= 7000) {
-        g_lastFireMs = now;
-        float ang = (float)(rand() % 360) * 0.017453f;
-        float dist = 30.0f + (float)(rand() % 50);
-        CVector fp = { pPos.x + cosf(ang) * dist, pPos.y + sinf(ang) * dist, 0.0f };
-        fp.z = FindGroundZ(fp.x, fp.y) + 0.5f;
-        StartFire(pFireMgr, fp, nullptr, 1.8f, 1, 1, 9000);
-    }
-
-    // Carros distantes explodindo (40m - 90m, nunca o carro do jogador)
-    if(pVehPool && *pVehPool && AddExplosion && now - g_lastBoomMs >= 12000) {
-        g_lastBoomMs = now;
-        void* myCar = Veh(player);
-        CPool* vp = *pVehPool;
-        for(int tries = 0; tries < 12; ++tries) {
-            int idx = rand() % vp->size;
-            if(vp->flags[idx] & 0x80) continue;
-            void* v = vp->objects + idx * 0xA2C;
-            if(v == myCar) continue;
-            CVector vpPos = Pos(v);
-            float d2 = Dist2(pPos, vpPos);
-            if(d2 >= 1600.0f && d2 <= 8100.0f) {
-                AddExplosion(nullptr, nullptr, 0, vpPos, 0, 1, 1.0f, 0);
-                break;
-            }
-        }
-    }
-}
-
 #define SYM(var, name) *(uintptr_t*)(&var) = aml->GetSym(g_lib, name)
 
-extern "C" void OnModLoad() {
+static const char* INI_PATH = "/sdcard/Android_unprotected/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini";
+
+static bool  g_affectCJ        = true;
+static bool  g_affectNPCs      = true;
+static bool  g_carCrashOneHit  = true;
+static float g_crashImpulseMin = 4.0f;
+
+static void LoadConfig()
+{
+    FILE* f = fopen(INI_PATH, "r");
+    if(!f)
+    {
+        f = fopen(INI_PATH, "w");
+        if(f)
+        {
+            fprintf(f, "[OneHitOneKill]\nAffectCJ=1\nAffectNPCs=1\nCarCrashOneHit=1\nCrashImpulseMin=4.0\n");
+            fclose(f);
+        }
+        return;
+    }
+
+    char line[128];
+    while(fgets(line, sizeof(line), f))
+    {
+        if(line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+        int val = 0;
+        float fval = 0.0f;
+        if(sscanf(line, "AffectCJ=%d", &val) == 1) g_affectCJ = (val != 0);
+        else if(sscanf(line, "AffectNPCs=%d", &val) == 1) g_affectNPCs = (val != 0);
+        else if(sscanf(line, "CarCrashOneHit=%d", &val) == 1) g_carCrashOneHit = (val != 0);
+        else if(sscanf(line, "CrashImpulseMin=%f", &fval) == 1 && fval > 0.0f) g_crashImpulseMin = fval;
+    }
+    fclose(f);
+}
+
+static bool ShouldAffect(void* ped)
+{
+    if(!ped) return false;
+    int pt = *(int*)((uint8_t*)ped + 0x59C);
+    if(pt == 0) return g_affectCJ;
+    return g_affectNPCs;
+}
+
+static void KillVehicleOccupants(void* veh)
+{
+    if(!veh) return;
+    uint8_t* v = (uint8_t*)veh;
+    void* drv = *(void**)(v + 0x464);
+    if(ShouldAffect(drv)) *(float*)((uint8_t*)drv + 0x544) = 0.0f;
+
+    for(int i = 0; i < 8; ++i)
+    {
+        void* pass = *(void**)(v + 0x468 + 4 * i);
+        if(ShouldAffect(pass)) *(float*)((uint8_t*)pass + 0x544) = 0.0f;
+    }
+}
+
+DECL_HOOKv(ComputeDamageResponse, void* self, void* victim, void* dmgResp, bool bUnk)
+{
+    ComputeDamageResponse(self, victim, dmgResp, bUnk);
+
+    if(!ShouldAffect(victim) || !dmgResp) return;
+    *(float*)((uint8_t*)dmgResp + 0x00) = 9999.0f; // m_fDamageHealth
+    *(uint8_t*)((uint8_t*)dmgResp + 0x0D) = 1;     // m_bHealthZero
+    *(float*)((uint8_t*)victim + 0x544) = 0.0f;    // m_fHealth
+}
+
+DECL_HOOKv(Automobile_VehicleDamage, void* self, float impulse, uint16_t piece, void* inflictor, void* hitPos, void* dir, int weap)
+{
+    Automobile_VehicleDamage(self, impulse, piece, inflictor, hitPos, dir, weap);
+
+    if(g_carCrashOneHit && impulse >= g_crashImpulseMin)
+        KillVehicleOccupants(self);
+}
+
+DECL_HOOKv(Bike_VehicleDamage, void* self, float impulse, uint16_t piece, void* inflictor, void* hitPos, void* dir, int weap)
+{
+    Bike_VehicleDamage(self, impulse, piece, inflictor, hitPos, dir, weap);
+
+    if(g_carCrashOneHit && impulse >= g_crashImpulseMin)
+        KillVehicleOccupants(self);
+}
+
+extern "C" void OnModLoad()
+{
+    LoadConfig();
+
     g_lib = aml->GetLibHandle("libGTASA.so");
     if(!g_lib) return;
 
-    SYM(pVehPool, "_ZN6CPools15ms_pVehiclePoolE");
-    SYM(pTimeMs, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    pFireMgr = (void*)aml->GetSym(g_lib, "gFireManager");
-
-    SYM(FindGroundZ, "_ZN6CWorld19FindGroundZForCoordEff");
-    SYM(StartFire, "_ZN12CFireManager15StartScriptFireERK7CVectorP7CEntityfhai");
-    SYM(AddExplosion, "_ZN10CExplosion12AddExplosionEP7CEntityS1_14eExplosionType7CVectorjhfh");
-
-    HOOKSYM(PlayerControlHook, g_lib, "_ZN10CPlayerPed14ProcessControlEv");
+    HOOK(ComputeDamageResponse,    aml->GetSym(g_lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"));
+    HOOK(Automobile_VehicleDamage, aml->GetSym(g_lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
+    HOOK(Bike_VehicleDamage,       aml->GetSym(g_lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType"));
 }
