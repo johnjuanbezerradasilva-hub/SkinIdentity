@@ -1,4 +1,4 @@
-name: Build OneHitOneKill
+name: Build AML Mod
 
 on:
   push:
@@ -10,17 +10,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone AndroidModLoader
+      - name: Pegar headers do AML
         run: |
-          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml
-          cp -r /tmp/aml/mod jni/mod
+          git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader.git _aml
+          mkdir -p jni/mod
+          cp -r _aml/mod/* jni/mod/
+          rm -rf _aml
 
-      - name: Build with NDK
-        run: $ANDROID_NDK_LATEST_HOME/ndk-build -j$(nproc)
+      - name: Compilar com NDK
+        run: $ANDROID_NDK_LATEST_HOME/ndk-build -j$(nproc) NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
       - name: Upload .so
         uses: actions/upload-artifact@v4
         with:
-          name: OneHitOneKill-armeabi-v7a
+          name: SkinIdentity-armeabi-v7a
           path: libs/armeabi-v7a/*.so
           
