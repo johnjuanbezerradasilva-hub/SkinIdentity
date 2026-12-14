@@ -1,28 +1,52 @@
-name: Build AML Mod
+name: Build SkinIdentity AML Plugin (32-bit)
 
 on:
   push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Pegar headers do AML
+      - name: Download AndroidModLoader mod template (headers)
         run: |
-          git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader.git _aml
-          mkdir -p jni/mod
-          cp -r _aml/mod/* jni/mod/
-          rm -rf _aml
+          wget -q -O AML_src.zip https://github.com/RusJJ/AndroidModLoader/archive/refs/heads/main.zip
+          unzip -q AML_src.zip
+          mv AndroidModLoader-main/mod ./mod
+          rm -rf AndroidModLoader-main AML_src.zip
 
-      - name: Compilar com NDK
-        run: $ANDROID_NDK_LATEST_HOME/ndk-build -j$(nproc) NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - name: Install Android NDK (r25c)
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r25c
+          local-cache: true
 
-      - name: Upload .so
+      - name: Build the plugin (armeabi-v7a only)
+        run: |
+          ndk-build NDK_PROJECT_PATH=. \
+                    APP_BUILD_SCRIPT=./Android.mk \
+                    NDK_APPLICATION_MK=./Application.mk \
+                    NDK_DEBUG=0 -j$(nproc)
+
+      - name: List output
+        run: |
+          find libs -type f -name "*.so" -ls || true
+          ls -la libs/armeabi-v7a/ || true
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SkinIdentity-armeabi-v7a
-          path: libs/armeabi-v7a/*.so
-          
+          name: SkinIdentity-AML-32bit
+          path: |
+            libs/armeabi-v7a/libSkinIdentity.so
+          if-no-files-found: error
+          retention-days: 30
