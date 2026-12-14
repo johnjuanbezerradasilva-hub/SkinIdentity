@@ -1,6 +1,5 @@
 #include <mod/amlmod.h>
 #include <stdint.h>
-#include <math.h>
 
 MYMOD(local.skinidentity, SkinIdentity, 1.0, user)
 
@@ -8,7 +7,6 @@ MYMOD(local.skinidentity, SkinIdentity, 1.0, user)
     if (uintptr_t _a = aml->GetSym(hGTASA, sym)) \
         aml->Hook((void*)_a, (void*)(fn), (void**)&(orig))
 
-// Offsets verificados na libGTASA.so (ARMv7)
 #define PED_STRIDE       0x7CC
 #define OFF_MATRIX       0x14
 #define OFF_POS          0x04
@@ -33,6 +31,8 @@ enum {
 };
 
 typedef void     (*ProcessControl_t)(void*);
+typedef void     (*ProcessGroup_t)(void*, void*);
+typedef void     (*DisbandGroup_t)(void*);
 typedef void*    (*FindPlayerPed_t)(int);
 typedef void*    (*FindPlayerWanted_t)(int);
 typedef void     (*SetWanted_t)(void*, int);
@@ -40,6 +40,7 @@ typedef uint8_t  (*IsAlive_t)(void*);
 typedef uint32_t (*GetPedTypeAcq_t)(int acquiType, int pedType);
 typedef void     (*SetPedTypeAcq_t)(int acquiType, int pedType, uint32_t bit);
 typedef void     (*ClrPedTypeAcq_t)(int acquiType, int pedType, uint32_t bit);
+typedef void     (*SetAttackWithCops_t)(int pedType, bool enable);
 typedef void     (*GiveWeapon_t)(void*, int, uint32_t, bool);
 typedef void     (*SetCurrentWep_t)(void*, int);
 typedef void     (*RequestModel_t)(int, int);
@@ -50,26 +51,30 @@ typedef void     (*SetTask_t)(void* taskMgr, void* task, int slot, bool force);
 typedef void     (*HelpMsg_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
 typedef void     (*ComputeDmgResp_t)(void*, void*, void*, bool);
 
-static ProcessControl_t   OrigPlayerProc        = nullptr;
-static ComputeDmgResp_t   OrigComputeDmgResp    = nullptr;
-static FindPlayerPed_t    FindPlayerPed         = nullptr;
-static FindPlayerWanted_t FindPlayerWanted      = nullptr;
-static SetWanted_t        SetWantedLevel        = nullptr;
-static IsAlive_t          IsAlive               = nullptr;
-static GetPedTypeAcq_t    GetPedTypeAcq         = nullptr;
-static SetPedTypeAcq_t    SetPedTypeAcq         = nullptr;
-static ClrPedTypeAcq_t    ClrPedTypeAcq         = nullptr;
-static GiveWeapon_t       GiveWeapon            = nullptr;
-static SetCurrentWep_t    SetCurrentWeapon      = nullptr;
-static RequestModel_t     RequestModel          = nullptr;
-static LoadModels_t       LoadAllModels         = nullptr;
-static TaskNew_t          TaskNew               = nullptr;
-static KillPedCtor_t      KillPedCtor           = nullptr;
-static SetTask_t          SetTask               = nullptr;
-static HelpMsg_t          SetHelpMessage        = nullptr;
+static ProcessControl_t    OrigPlayerProc        = nullptr;
+static ProcessGroup_t      OrigProcessGroup      = nullptr;
+static ComputeDmgResp_t    OrigComputeDmgResp    = nullptr;
+static DisbandGroup_t      DisbandPlayerGroup    = nullptr;
+static FindPlayerPed_t     FindPlayerPed         = nullptr;
+static FindPlayerWanted_t  FindPlayerWanted      = nullptr;
+static SetWanted_t         SetWantedLevel        = nullptr;
+static IsAlive_t           IsAlive               = nullptr;
+static GetPedTypeAcq_t     GetPedTypeAcq         = nullptr;
+static SetPedTypeAcq_t     SetPedTypeAcq         = nullptr;
+static ClrPedTypeAcq_t     ClrPedTypeAcq         = nullptr;
+static SetAttackWithCops_t SetAttackWithCops     = nullptr;
+static GiveWeapon_t        GiveWeapon            = nullptr;
+static SetCurrentWep_t     SetCurrentWeapon      = nullptr;
+static RequestModel_t      RequestModel          = nullptr;
+static LoadModels_t        LoadAllModels         = nullptr;
+static TaskNew_t           TaskNew               = nullptr;
+static KillPedCtor_t       KillPedCtor           = nullptr;
+static SetTask_t           SetTask               = nullptr;
+static HelpMsg_t           SetHelpMessage        = nullptr;
 
-static uint8_t** g_pedPool = nullptr;
-static uint32_t* g_timeMs  = nullptr;
+static uint8_t** g_pedPool       = nullptr;
+static uint32_t* g_timeMs        = nullptr;
+static uintptr_t g_procGroupBase = 0;
 
 static bool     g_savedOrig = false;
 static uint32_t g_origAcq[17][5];
@@ -88,26 +93,36 @@ static bool IsCopModel(uint16_t m) {
 }
 
 static int GetGangPedTypeForModel(uint16_t m) {
-    // 7=Ballas, 8=Grove, 9=Vagos, 10=Rifa, 11=DaNang, 12=Mafia, 13=Triads, 14=Aztecas
     switch (m) {
         case 102: case 103: case 104:
-            return 7;
+            return 7;  // Ballas
         case 105: case 106: case 107: case 4: case 5: case 86: case 269: case 270: case 271:
-            return 8;
+            return 8;  // Grove Street
         case 108: case 109: case 110:
-            return 9;
+            return 9;  // Los Santos Vagos
         case 173: case 174: case 175: case 273:
-            return 10;
+            return 10; // San Fierro Rifa
         case 121: case 122: case 123: case 49:
-            return 11;
+            return 11; // Da Nang Boys
         case 111: case 112: case 113: case 119: case 124: case 125: case 126: case 127: case 272:
-            return 12;
+            return 12; // Mafia
         case 117: case 118: case 120: case 208: case 294:
-            return 13;
+            return 13; // Triads
         case 114: case 115: case 116: case 292:
-            return 14;
+            return 14; // Varrios Los Aztecas
         default:
             return -1;
+    }
+}
+
+static void PatchRecruitGangType(uint8_t targetGangType) {
+    if (!g_procGroupBase) return;
+    static const uintptr_t kCmpOffsets[3] = { 0xB4, 0x1B8, 0x320 };
+    for (int i = 0; i < 3; ++i) {
+        uintptr_t addr = g_procGroupBase + kCmpOffsets[i];
+        if (*(uint8_t*)(addr + 1) == 0x28) { // Thumb: cmp r0, #imm8
+            aml->Write(addr, (uintptr_t)&targetGangType, 1);
+        }
     }
 }
 
@@ -146,21 +161,28 @@ static void SetTypeBit(int pedType, int acq, bool on) {
     if (!on && ClrPedTypeAcq) ClrPedTypeAcq(acq, pedType, 1u);
 }
 
-static void ApplyIdentityAcquaintances() {
+static void UpdateGangCopProtection(int activeGangType) {
+    if (!SetAttackWithCops) return;
+    for (int pt = 7; pt <= 16; ++pt) {
+        SetAttackWithCops(pt, pt == activeGangType);
+    }
+}
+
+static void ApplyIdentityRules(void* playerPed) {
     if (!g_savedOrig) return;
 
     if (g_identity == ID_CJ) {
         for (int pt = 6; pt <= 16; ++pt) {
             for (int acq = 0; acq < 5; ++acq) {
-                bool wasOn = (g_origAcq[pt][acq] & 1u) != 0;
-                SetTypeBit(pt, acq, wasOn);
+                SetTypeBit(pt, acq, (g_origAcq[pt][acq] & 1u) != 0);
             }
         }
+        UpdateGangCopProtection(8);
+        PatchRecruitGangType(8);
         return;
     }
 
     if (g_identity == ID_CIV || g_identity == ID_COP) {
-        // Todas as gangues neutras (sem Dislike/Hate)
         for (int pt = 7; pt <= 16; ++pt) {
             SetTypeBit(pt, ACQ_RESPECT, false);
             SetTypeBit(pt, ACQ_LIKE,    false);
@@ -179,15 +201,15 @@ static void ApplyIdentityAcquaintances() {
                 SetTypeBit(6, acq, (g_origAcq[6][acq] & 1u) != 0);
             }
         }
+        UpdateGangCopProtection(-1);
+        if (DisbandPlayerGroup) DisbandPlayerGroup(playerPed);
         return;
     }
 
     if (g_identity == ID_GANG) {
-        // Policia volta ao normal
         for (int acq = 0; acq < 5; ++acq) {
             SetTypeBit(6, acq, (g_origAcq[6][acq] & 1u) != 0);
         }
-        // Propria gangue amigavel, todas as outras hostis (provocam + atacam)
         for (int pt = 7; pt <= 16; ++pt) {
             if (pt == g_myGangType) {
                 SetTypeBit(pt, ACQ_RESPECT, true);
@@ -203,6 +225,9 @@ static void ApplyIdentityAcquaintances() {
                 SetTypeBit(pt, ACQ_HATE,    true);
             }
         }
+        UpdateGangCopProtection(g_myGangType);
+        PatchRecruitGangType((uint8_t)g_myGangType);
+        if (DisbandPlayerGroup) DisbandPlayerGroup(playerPed);
     }
 }
 
@@ -222,7 +247,7 @@ static void OrderCopDefend(uint8_t* cop, void* attacker, bool useGun) {
     void* taskMgr = (uint8_t*)intel + 4;
 
     if (GiveWeapon && SetCurrentWeapon) {
-        int wep = useGun ? 22 : 3; // 22=Colt45, 3=Cassetete
+        int wep = useGun ? 22 : 3;
         int mdl = useGun ? 346 : 334;
         if (RequestModel && LoadAllModels) {
             RequestModel(mdl, 2);
@@ -237,6 +262,13 @@ static void OrderCopDefend(uint8_t* cop, void* attacker, bool useGun) {
         KillPedCtor(task, attacker, 0, 0, 0, 0, 0);
         SetTask(taskMgr, task, 3, false);
     }
+}
+
+static void Hook_ProcessGroupBehaviour(void* playerPed, void* pad) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) {
+        return; // Remove recrutamento e botao para civil/policial
+    }
+    OrigProcessGroup(playerPed, pad);
 }
 
 static void Hook_PlayerProcessControl(void* playerPed) {
@@ -266,10 +298,9 @@ static void Hook_PlayerProcessControl(void* playerPed) {
             g_myGangType = -1;
             if (SetHelpMessage) SetHelpMessage("Identidade: Pedestre Comum", nullptr, false, false, false, 0);
         }
-        ApplyIdentityAcquaintances();
+        ApplyIdentityRules(playerPed);
     }
 
-    // Policial nunca recebe nivel de procurado
     if (g_identity == ID_COP && FindPlayerWanted && SetWantedLevel) {
         void* wanted = FindPlayerWanted(0);
         if (wanted && *(int*)wanted > 0) {
@@ -335,24 +366,32 @@ extern "C" void OnModLoad() {
     void* hGTASA = (void*)aml->GetLib("libGTASA.so");
     if (!hGTASA) return;
 
-    FindPlayerPed    = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
-    FindPlayerWanted = (FindPlayerWanted_t)aml->GetSym(hGTASA, "_Z16FindPlayerWantedi");
-    SetWantedLevel   = (SetWanted_t)aml->GetSym(hGTASA, "_ZN7CWanted14SetWantedLevelEi");
-    IsAlive          = (IsAlive_t)aml->GetSym(hGTASA, "_ZNK4CPed7IsAliveEv");
-    GetPedTypeAcq    = (GetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType23GetPedTypeAcquaintancesEii");
-    SetPedTypeAcq    = (SetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
-    ClrPedTypeAcq    = (ClrPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType26ClearPedTypeAsAcquaintanceEiij");
-    GiveWeapon       = (GiveWeapon_t)aml->GetSym(hGTASA, "_ZN4CPed10GiveWeaponE11eWeaponTypejb");
-    SetCurrentWeapon = (SetCurrentWep_t)aml->GetSym(hGTASA, "_ZN4CPed16SetCurrentWeaponE11eWeaponType");
-    RequestModel     = (RequestModel_t)aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
-    LoadAllModels    = (LoadModels_t)aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb");
-    TaskNew          = (TaskNew_t)aml->GetSym(hGTASA, "_ZN5CTasknwEj");
-    KillPedCtor      = (KillPedCtor_t)aml->GetSym(hGTASA, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
-    SetTask          = (SetTask_t)aml->GetSym(hGTASA, "_ZN12CTaskManager7SetTaskEP5CTaskib");
-    SetHelpMessage   = (HelpMsg_t)aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
+    FindPlayerPed      = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
+    FindPlayerWanted   = (FindPlayerWanted_t)aml->GetSym(hGTASA, "_Z16FindPlayerWantedi");
+    SetWantedLevel     = (SetWanted_t)aml->GetSym(hGTASA, "_ZN7CWanted14SetWantedLevelEi");
+    IsAlive            = (IsAlive_t)aml->GetSym(hGTASA, "_ZNK4CPed7IsAliveEv");
+    GetPedTypeAcq      = (GetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType23GetPedTypeAcquaintancesEii");
+    SetPedTypeAcq      = (SetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
+    ClrPedTypeAcq      = (ClrPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType26ClearPedTypeAsAcquaintanceEiij");
+    SetAttackWithCops  = (SetAttackWithCops_t)aml->GetSym(hGTASA, "_ZN6CGangs27SetWillAttackPlayerWithCopsE8ePedTypeb");
+    DisbandPlayerGroup = (DisbandGroup_t)aml->GetSym(hGTASA, "_ZN10CPlayerPed18DisbandPlayerGroupEv");
+    GiveWeapon         = (GiveWeapon_t)aml->GetSym(hGTASA, "_ZN4CPed10GiveWeaponE11eWeaponTypejb");
+    SetCurrentWeapon   = (SetCurrentWep_t)aml->GetSym(hGTASA, "_ZN4CPed16SetCurrentWeaponE11eWeaponType");
+    RequestModel       = (RequestModel_t)aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
+    LoadAllModels      = (LoadModels_t)aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb");
+    TaskNew            = (TaskNew_t)aml->GetSym(hGTASA, "_ZN5CTasknwEj");
+    KillPedCtor        = (KillPedCtor_t)aml->GetSym(hGTASA, "_ZN25CTaskComplexKillPedOnFootC1EP4CPedijjji");
+    SetTask            = (SetTask_t)aml->GetSym(hGTASA, "_ZN12CTaskManager7SetTaskEP5CTaskib");
+    SetHelpMessage     = (HelpMsg_t)aml->GetSym(hGTASA, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
 
     g_pedPool = (uint8_t**)aml->GetSym(hGTASA, "_ZN6CPools11ms_pPedPoolE");
     g_timeMs  = (uint32_t*)aml->GetSym(hGTASA, "_ZN6CTimer22m_snTimeInMillisecondsE");
+
+    uintptr_t procGrpSym = aml->GetSym(hGTASA, "_ZN10CPlayerPed21ProcessGroupBehaviourEP4CPad");
+    if (procGrpSym) {
+        g_procGroupBase = procGrpSym & ~1u;
+        aml->Hook((void*)procGrpSym, (void*)Hook_ProcessGroupBehaviour, (void**)&OrigProcessGroup);
+    }
 
     HOOK_SYM("_ZN10CPlayerPed14ProcessControlEv", Hook_PlayerProcessControl, OrigPlayerProc);
     HOOK_SYM("_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb", Hook_ComputeDamageResponse, OrigComputeDmgResp);
