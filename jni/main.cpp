@@ -36,11 +36,16 @@ typedef void     (*DisbandGroup_t)(void*);
 typedef void*    (*FindPlayerPed_t)(int);
 typedef void*    (*FindPlayerWanted_t)(int);
 typedef void     (*SetWanted_t)(void*, int);
+typedef void     (*RegCrime_t)(void*, int, float*, uint32_t, bool);
+typedef void     (*AddCrimeQ_t)(void*, int, uint32_t, float*, bool, bool);
 typedef uint8_t  (*IsAlive_t)(void*);
 typedef uint32_t (*GetPedTypeAcq_t)(int acquiType, int pedType);
 typedef void     (*SetPedTypeAcq_t)(int acquiType, int pedType, uint32_t bit);
 typedef void     (*ClrPedTypeAcq_t)(int acquiType, int pedType, uint32_t bit);
 typedef void     (*SetAttackWithCops_t)(int pedType, bool enable);
+typedef void     (*AddAcqEvent_t)(void*, void*, int, void**);
+typedef uint8_t  (*GroupPadFn_t)(void*, bool, bool);
+typedef uint8_t  (*GroupPadJust_t)(void*, bool);
 typedef void     (*GiveWeapon_t)(void*, int, uint32_t, bool);
 typedef void     (*SetCurrentWep_t)(void*, int);
 typedef void     (*RequestModel_t)(int, int);
@@ -54,10 +59,18 @@ typedef void     (*ComputeDmgResp_t)(void*, void*, void*, bool);
 static ProcessControl_t    OrigPlayerProc        = nullptr;
 static ProcessGroup_t      OrigProcessGroup      = nullptr;
 static ComputeDmgResp_t    OrigComputeDmgResp    = nullptr;
+static SetWanted_t         OrigSetWantedLevel    = nullptr;
+static RegCrime_t          OrigRegisterCrime     = nullptr;
+static AddCrimeQ_t         OrigAddCrimeToQ       = nullptr;
+static AddAcqEvent_t       OrigAddAcqEvent       = nullptr;
+static GroupPadFn_t        OrigGetGroupFwd       = nullptr;
+static GroupPadFn_t        OrigGetGroupBack      = nullptr;
+static GroupPadJust_t      OrigGroupFwdJust      = nullptr;
+static GroupPadJust_t      OrigGroupBackJust     = nullptr;
+
 static DisbandGroup_t      DisbandPlayerGroup    = nullptr;
 static FindPlayerPed_t     FindPlayerPed         = nullptr;
 static FindPlayerWanted_t  FindPlayerWanted      = nullptr;
-static SetWanted_t         SetWantedLevel        = nullptr;
 static IsAlive_t           IsAlive               = nullptr;
 static GetPedTypeAcq_t     GetPedTypeAcq         = nullptr;
 static SetPedTypeAcq_t     SetPedTypeAcq         = nullptr;
@@ -75,6 +88,8 @@ static HelpMsg_t           SetHelpMessage        = nullptr;
 static uint8_t** g_pedPool       = nullptr;
 static uint32_t* g_timeMs        = nullptr;
 static uintptr_t g_procGroupBase = 0;
+static uintptr_t g_joinGroupBase = 0;
+static uintptr_t g_tapTargetBase = 0;
 
 static bool     g_savedOrig = false;
 static uint32_t g_origAcq[17][5];
@@ -115,14 +130,30 @@ static int GetGangPedTypeForModel(uint16_t m) {
     }
 }
 
+static bool IsGangPed(void* ped) {
+    if (!ped) return false;
+    int pt = *(int*)((uint8_t*)ped + OFF_PEDTYPE);
+    return (pt >= 7 && pt <= 16);
+}
+
+static void PatchByteIfCmpR0(uintptr_t addr, uint8_t val) {
+    if (!addr) return;
+    if (*(uint8_t*)(addr + 1) == 0x28) {
+        aml->Write(addr, (uintptr_t)&val, 1);
+    }
+}
+
 static void PatchRecruitGangType(uint8_t targetGangType) {
-    if (!g_procGroupBase) return;
-    static const uintptr_t kCmpOffsets[3] = { 0xB4, 0x1B8, 0x320 };
-    for (int i = 0; i < 3; ++i) {
-        uintptr_t addr = g_procGroupBase + kCmpOffsets[i];
-        if (*(uint8_t*)(addr + 1) == 0x28) { // Thumb: cmp r0, #imm8
-            aml->Write(addr, (uintptr_t)&targetGangType, 1);
-        }
+    if (g_procGroupBase) {
+        PatchByteIfCmpR0(g_procGroupBase + 0xB4, targetGangType);
+        PatchByteIfCmpR0(g_procGroupBase + 0x1B8, targetGangType);
+        PatchByteIfCmpR0(g_procGroupBase + 0x320, targetGangType);
+    }
+    if (g_joinGroupBase) {
+        PatchByteIfCmpR0(g_joinGroupBase + 0x2C, targetGangType);
+    }
+    if (g_tapTargetBase) {
+        PatchByteIfCmpR0(g_tapTargetBase + 0x156, targetGangType);
     }
 }
 
@@ -196,12 +227,17 @@ static void ApplyIdentityRules(void* playerPed) {
             SetTypeBit(6, ACQ_IGNORE,  false);
             SetTypeBit(6, ACQ_DISLIKE, false);
             SetTypeBit(6, ACQ_HATE,    false);
+            if (FindPlayerWanted && OrigSetWantedLevel) {
+                void* wanted = FindPlayerWanted(0);
+                if (wanted) OrigSetWantedLevel(wanted, 0);
+            }
         } else {
             for (int acq = 0; acq < 5; ++acq) {
                 SetTypeBit(6, acq, (g_origAcq[6][acq] & 1u) != 0);
             }
         }
         UpdateGangCopProtection(-1);
+        PatchRecruitGangType(0xFF);
         if (DisbandPlayerGroup) DisbandPlayerGroup(playerPed);
         return;
     }
@@ -264,10 +300,53 @@ static void OrderCopDefend(uint8_t* cop, void* attacker, bool useGun) {
     }
 }
 
-static void Hook_ProcessGroupBehaviour(void* playerPed, void* pad) {
-    if (g_identity == ID_CIV || g_identity == ID_COP) {
-        return; // Remove recrutamento e botao para civil/policial
+static void Hook_SetWantedLevel(void* wanted, int level) {
+    if (g_identity == ID_COP) level = 0;
+    OrigSetWantedLevel(wanted, level);
+}
+
+static void Hook_RegisterCrime(void* wanted, int crimeType, float* pos, uint32_t id, bool bPoliceDontCare) {
+    if (g_identity == ID_COP) return;
+    OrigRegisterCrime(wanted, crimeType, pos, id, bPoliceDontCare);
+}
+
+static void Hook_AddCrimeToQ(void* wanted, int crimeType, uint32_t id, float* pos, bool bAlreadyReported, bool bPoliceDontCare) {
+    if (g_identity == ID_COP) return;
+    OrigAddCrimeToQ(wanted, crimeType, id, pos, bAlreadyReported, bPoliceDontCare);
+}
+
+static void Hook_AddAcquaintanceEvent(void* scanner, void* ped, int acquiType, void** target) {
+    if (IsGangPed(ped) && target && FindPlayerPed && *target == FindPlayerPed(0)) {
+        if (acquiType == ACQ_DISLIKE || acquiType == ACQ_HATE) {
+            if (g_identity == ID_CIV || g_identity == ID_COP) return;
+            if (g_identity == ID_GANG && *(int*)((uint8_t*)ped + OFF_PEDTYPE) == g_myGangType) return;
+        }
     }
+    OrigAddAcqEvent(scanner, ped, acquiType, target);
+}
+
+static uint8_t Hook_GetGroupFwd(void* pad, bool a, bool b) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) return 0;
+    return OrigGetGroupFwd(pad, a, b);
+}
+
+static uint8_t Hook_GetGroupBack(void* pad, bool a, bool b) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) return 0;
+    return OrigGetGroupBack(pad, a, b);
+}
+
+static uint8_t Hook_GroupFwdJust(void* pad, bool a) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) return 0;
+    return OrigGroupFwdJust(pad, a);
+}
+
+static uint8_t Hook_GroupBackJust(void* pad, bool a) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) return 0;
+    return OrigGroupBackJust(pad, a);
+}
+
+static void Hook_ProcessGroupBehaviour(void* playerPed, void* pad) {
+    if (g_identity == ID_CIV || g_identity == ID_COP) return;
     OrigProcessGroup(playerPed, pad);
 }
 
@@ -301,11 +380,9 @@ static void Hook_PlayerProcessControl(void* playerPed) {
         ApplyIdentityRules(playerPed);
     }
 
-    if (g_identity == ID_COP && FindPlayerWanted && SetWantedLevel) {
+    if (g_identity == ID_COP && FindPlayerWanted && OrigSetWantedLevel) {
         void* wanted = FindPlayerWanted(0);
-        if (wanted && *(int*)wanted > 0) {
-            SetWantedLevel(wanted, 0);
-        }
+        if (wanted) OrigSetWantedLevel(wanted, 0);
     }
 
     uint32_t now = *g_timeMs;
@@ -368,7 +445,6 @@ extern "C" void OnModLoad() {
 
     FindPlayerPed      = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
     FindPlayerWanted   = (FindPlayerWanted_t)aml->GetSym(hGTASA, "_Z16FindPlayerWantedi");
-    SetWantedLevel     = (SetWanted_t)aml->GetSym(hGTASA, "_ZN7CWanted14SetWantedLevelEi");
     IsAlive            = (IsAlive_t)aml->GetSym(hGTASA, "_ZNK4CPed7IsAliveEv");
     GetPedTypeAcq      = (GetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType23GetPedTypeAcquaintancesEii");
     SetPedTypeAcq      = (SetPedTypeAcq_t)aml->GetSym(hGTASA, "_ZN8CPedType24SetPedTypeAsAcquaintanceEiij");
@@ -392,7 +468,17 @@ extern "C" void OnModLoad() {
         g_procGroupBase = procGrpSym & ~1u;
         aml->Hook((void*)procGrpSym, (void*)Hook_ProcessGroupBehaviour, (void**)&OrigProcessGroup);
     }
+    if (uintptr_t s = aml->GetSym(hGTASA, "_ZN10CPlayerPed23MakeThisPedJoinOurGroupEP4CPed")) g_joinGroupBase = s & ~1u;
+    if (uintptr_t s = aml->GetSym(hGTASA, "_ZN10CPlayerPed17HandleTapToTargetEffb")) g_tapTargetBase = s & ~1u;
 
     HOOK_SYM("_ZN10CPlayerPed14ProcessControlEv", Hook_PlayerProcessControl, OrigPlayerProc);
     HOOK_SYM("_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb", Hook_ComputeDamageResponse, OrigComputeDmgResp);
+    HOOK_SYM("_ZN7CWanted14SetWantedLevelEi", Hook_SetWantedLevel, OrigSetWantedLevel);
+    HOOK_SYM("_ZN7CWanted13RegisterCrimeE10eCrimeTypeRK7CVectorjb", Hook_RegisterCrime, OrigRegisterCrime);
+    HOOK_SYM("_ZN7CWanted11AddCrimeToQE10eCrimeTypejRK7CVectorbb", Hook_AddCrimeToQ, OrigAddCrimeToQ);
+    HOOK_SYM("_ZN23CPedAcquaintanceScanner20AddAcquaintanceEventERK4CPediPS0_", Hook_AddAcquaintanceEvent, OrigAddAcqEvent);
+    HOOK_SYM("_ZN4CPad22GetGroupControlForwardEbb", Hook_GetGroupFwd, OrigGetGroupFwd);
+    HOOK_SYM("_ZN4CPad19GetGroupControlBackEbb", Hook_GetGroupBack, OrigGetGroupBack);
+    HOOK_SYM("_ZN4CPad27GroupControlForwardJustDownEb", Hook_GroupFwdJust, OrigGroupFwdJust);
+    HOOK_SYM("_ZN4CPad24GroupControlBackJustDownEb", Hook_GroupBackJust, OrigGroupBackJust);
 }
