@@ -1,162 +1,197 @@
 #include <mod/amlmod.h>
-#include <android/log.h>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <stdint.h>
+#include <stdlib.h>
 
-MYMOD(net.gtasa.onehitonekill, OneHitOneKill, 1.3, Gemini)
+MYMOD(local.gangtactical, GangTactical, 1.0, user)
 
-static bool g_AffectCJ = true;
-static bool g_AffectNPCs = true;
-static bool g_CarCrashOneHit = true;
-static float g_CrashImpulseMin = 0.25f;
+#define HOOK_SYM(sym, fn, orig) \
+    if (uintptr_t _a = aml->GetSym(hGTASA, sym)) \
+        aml->Hook((void*)_a, (void*)(fn), (void**)&(orig))
 
-static void* (*FindPlayerPed)(int playerId) = nullptr;
-static void* CWorld__Players = nullptr;
-static void (*CPlayerInfo__KillPlayer)(void* playerInfo) = nullptr;
-static void (*CPedIntelligence__ClearTasks)(void* intel, bool bFirst, bool bSecond) = nullptr;
+#define PED_STRIDE       0x7CC
+#define OFF_HEALTH       0x544
+#define OFF_MAX_HEALTH   0x548
+#define OFF_PEDTYPE      0x59C
+#define OFF_VEHICLE      0x590
+#define OFF_SHOOT_RATE   0x71D
+#define OFF_ACCURACY     0x71E
+#define OFF_FIGHT_STYLE  0x735
+#define OFF_FIGHT_EXTRA  0x736
 
-static void LoadConfigIni()
-{
-    const char* paths[] = {
-        "/sdcard/Android_unprotected/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini",
-        "/sdcard/Android/data/com.rockstargames.gtasa/configs/OneHitOneKill.ini"
-    };
+#define GANG_HP          250.0f
+#define PED_PIECE_HEAD   9
+#define SCAN_MS          350
 
-    FILE* f = nullptr;
-    for (int i = 0; i < 2; ++i)
-    {
-        f = fopen(paths[i], "r");
-        if (f) break;
+static const uint8_t kFightStyles[] = { 5, 6, 7, 15, 16 };
+static const int     kMeleeWeps[]   = { 4, 5 }; // Faca, Taco de Baseball
+// Colt45(22), SawnOff(26), Uzi(28), MP5(29), AK47(30), Tec9(32), CountryRifle(33)
+static const int     kGunWeps[]     = { 22, 26, 28, 29, 30, 32, 33 };
+static const int     kWepModels[]   = { 335, 336, 346, 350, 352, 353, 355, 357, 372 };
+
+typedef void    (*ProcessControl_t)(void*);
+typedef void    (*GiveWeapon_t)(void*, int, uint32_t, bool);
+typedef void    (*ClearWeapons_t)(void*);
+typedef void    (*SetCurrentWeapon_t)(void*, int);
+typedef void    (*SetWeaponSkill_t)(void*, int, int8_t);
+typedef uint8_t (*IsAlive_t)(void*);
+typedef void    (*RequestModel_t)(int, int);
+typedef void    (*LoadModels_t)(bool);
+typedef void    (*ComputeDmgResp_t)(void*, void*, void*, bool);
+typedef uint8_t (*ComputeForceDeath_t)(void*, void*, void*);
+typedef void    (*ComputeDmgAnim_t)(void*, void*, bool);
+
+static ProcessControl_t    OrigProcessControl    = nullptr;
+static GiveWeapon_t        GiveWeapon            = nullptr;
+static ClearWeapons_t      ClearWeapons          = nullptr;
+static SetCurrentWeapon_t  SetCurrentWeapon      = nullptr;
+static SetWeaponSkill_t    SetWeaponSkill        = nullptr;
+static IsAlive_t           IsAlive               = nullptr;
+static RequestModel_t      RequestModel          = nullptr;
+static LoadModels_t        LoadAllModels         = nullptr;
+static ComputeDmgResp_t    OrigComputeDmgResp    = nullptr;
+static ComputeForceDeath_t OrigComputeForceDeath = nullptr;
+static ComputeDmgAnim_t    OrigComputeDmgAnim    = nullptr;
+
+static uint8_t** g_pedPool  = nullptr;
+static uint32_t* g_timeMs   = nullptr;
+static uint32_t  g_lastScan = 0;
+static bool      g_wepLoaded = false;
+
+struct HitCache { void* ped; int piece; };
+static HitCache g_hitCache[8] = {};
+static int      g_hitIdx = 0;
+
+static bool IsGangPed(void* ped) {
+    if (!ped) return false;
+    int t = *(int*)((uint8_t*)ped + OFF_PEDTYPE);
+    return (t >= 7 && t <= 16);
+}
+
+static void SaveLastPiece(void* ped, int piece) {
+    g_hitCache[g_hitIdx] = { ped, piece };
+    g_hitIdx = (g_hitIdx + 1) & 7;
+}
+
+static int GetLastPiece(void* ped) {
+    for (int i = 0; i < 8; ++i) {
+        if (g_hitCache[i].ped == ped) return g_hitCache[i].piece;
     }
+    return 0;
+}
 
-    if (!f)
-    {
-        __android_log_print(ANDROID_LOG_INFO, "OneHitOneKill", "INI nao encontrado, usando padrao.");
-        return;
+static void PreloadWeapons() {
+    if (g_wepLoaded || !RequestModel || !LoadAllModels) return;
+    g_wepLoaded = true;
+    for (int i = 0; i < (int)(sizeof(kWepModels) / sizeof(kWepModels[0])); ++i) {
+        RequestModel(kWepModels[i], 2);
     }
+    LoadAllModels(false);
+}
 
-    char line[256];
-    while (fgets(line, sizeof(line), f))
-    {
-        char* p = line;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == ';' || *p == '#' || *p == '[') continue;
+static void UpgradeGangPed(uint8_t* ped) {
+    *(uint8_t*)(ped + OFF_ACCURACY)   = 88;
+    *(uint8_t*)(ped + OFF_SHOOT_RATE) = 80;
+    *(uint8_t*)(ped + OFF_FIGHT_EXTRA) = 0x3F;
 
-        char key[64] = {0};
-        char val[64] = {0};
-        if (sscanf(p, "%63[^= \t]%*[ \t]=%*[ \t]%63[^\r\n \t;]", key, val) == 2)
-        {
-            if (strcmp(key, "AffectCJ") == 0) g_AffectCJ = (atoi(val) != 0);
-            else if (strcmp(key, "AffectNPCs") == 0) g_AffectNPCs = (atoi(val) != 0);
-            else if (strcmp(key, "CarCrashOneHit") == 0) g_CarCrashOneHit = (atoi(val) != 0);
-            else if (strcmp(key, "CrashImpulseMin") == 0) g_CrashImpulseMin = (float)atof(val);
+    if (*(float*)(ped + OFF_MAX_HEALTH) != GANG_HP) {
+        *(float*)(ped + OFF_MAX_HEALTH) = GANG_HP;
+        *(float*)(ped + OFF_HEALTH)     = GANG_HP;
+
+        *(uint8_t*)(ped + OFF_FIGHT_STYLE) = kFightStyles[rand() % 5];
+
+        if (ClearWeapons && GiveWeapon && SetCurrentWeapon) {
+            int melee = kMeleeWeps[rand() % 2];
+            int gun   = kGunWeps[rand() % 7];
+
+            ClearWeapons(ped);
+            GiveWeapon(ped, melee, 1, true);
+            GiveWeapon(ped, gun, 400, true);
+
+            // Hitman (2) libera duas maos para Colt45, SawnOff, Uzi e Tec9
+            if (SetWeaponSkill) SetWeaponSkill(ped, gun, 2);
+
+            if (*(void**)(ped + OFF_VEHICLE) == nullptr) {
+                SetCurrentWeapon(ped, gun);
+            }
         }
     }
-    fclose(f);
 }
 
-DECL_HOOKv(ComputeDamageResponse, void* self, void* ped, void* response, bool bSpeak)
-{
-    if (self && ped)
-    {
-        void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
-        bool isCJ = (ped == cj);
+static void Hook_PlayerProcessControl(void* playerPed) {
+    OrigProcessControl(playerPed);
+    PreloadWeapons();
+    if (!g_pedPool || !*g_pedPool || !g_timeMs) return;
 
-        if ((isCJ && g_AffectCJ) || (!isCJ && g_AffectNPCs))
-        {
-            *(float*)((uintptr_t)self + 0x04) = 9999.0f; // m_fDamageFactor antes do calculo
-            *(float*)((uintptr_t)ped + 0x54C) = 0.0f;   // m_fArmour = 0
+    uint32_t now = *g_timeMs;
+    if (now - g_lastScan < SCAN_MS) return;
+    g_lastScan = now;
+
+    uint8_t* pool  = *g_pedPool;
+    uint8_t* objs  = *(uint8_t**)(pool + 0);
+    uint8_t* flags = *(uint8_t**)(pool + 4);
+    int      size  = *(int*)(pool + 8);
+    if (!objs || !flags || size <= 0) return;
+
+    for (int i = 0; i < size; ++i) {
+        if (flags[i] & 0x80) continue;
+        uint8_t* ped = objs + i * PED_STRIDE;
+        if (ped == (uint8_t*)playerPed) continue;
+        if (IsAlive && !IsAlive(ped)) continue;
+        if (IsGangPed(ped)) UpgradeGangPed(ped);
+    }
+}
+
+static void Hook_ComputeDamageResponse(void* calc, void* ped, void* resp, bool bSpeak) {
+    bool gang = IsGangPed(ped);
+    int piece = *(int*)((uint8_t*)calc + 0x0C);
+
+    if (gang) {
+        SaveLastPiece(ped, piece);
+        if (piece == PED_PIECE_HEAD) {
+            *(float*)((uint8_t*)calc + 0x04) *= 2.5f; // Dano extra na cabeca
         }
     }
 
-    ComputeDamageResponse(self, ped, response, bSpeak);
+    OrigComputeDmgResp(calc, ped, resp, bSpeak);
+
+    if (gang && piece == PED_PIECE_HEAD) {
+        *(uint8_t*)((uint8_t*)resp + 0x09) = 0; // m_bForceDeath = false
+    }
 }
 
-static void KillOccupant(void* ped, void* cj)
-{
-    if (!ped || (uintptr_t)ped < 0x10000) return;
-    if ((*(uint8_t*)((uintptr_t)ped + 0x3A) & 7) != 3) return;
+static uint8_t Hook_ComputeWillForceDeath(void* calc, void* ped, void* resp) {
+    if (IsGangPed(ped) && *(int*)((uint8_t*)calc + 0x0C) == PED_PIECE_HEAD) {
+        return 0; // Headshot nao mata instantaneamente
+    }
+    return OrigComputeForceDeath(calc, ped, resp);
+}
 
-    float* health = (float*)((uintptr_t)ped + 0x544);
-    if (*health <= 0.0f) return;
-
-    if (ped == cj)
-    {
-        if (!g_AffectCJ) return;
-        *health = 0.0f;
-        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;
-        if (CPlayerInfo__KillPlayer && CWorld__Players)
-        {
-            CPlayerInfo__KillPlayer(CWorld__Players);
+static void Hook_ComputeDamageAnim(void* ev, void* ped, bool bSpeak) {
+    if (IsGangPed(ped) && (!IsAlive || IsAlive(ped))) {
+        if (GetLastPiece(ped) != PED_PIECE_HEAD) {
+            return; // Sem animacao de ferida/hesitacao fora da cabeca
         }
     }
-    else
-    {
-        if (!g_AffectNPCs) return;
-        *health = 0.0f;
-        *(float*)((uintptr_t)ped + 0x54C) = 0.0f;
-        void* intel = *(void**)((uintptr_t)ped + 0x440);
-        if (intel && (uintptr_t)intel > 0x10000 && CPedIntelligence__ClearTasks)
-        {
-            CPedIntelligence__ClearTasks(intel, true, true);
-        }
-    }
+    OrigComputeDmgAnim(ev, ped, bSpeak);
 }
 
-static void HandleVehicleCrash(void* veh, float impulse, int weapon)
-{
-    if (!veh || (uintptr_t)veh < 0x10000) return;
-    if ((*(uint8_t*)((uintptr_t)veh + 0x3A) & 7) != 2) return;
-    if (!g_CarCrashOneHit || (!g_AffectCJ && !g_AffectNPCs)) return;
-    if (impulse < g_CrashImpulseMin) return;
+extern "C" void OnModLoad() {
+    void* hGTASA = (void*)aml->GetLib("libGTASA.so");
+    if (!hGTASA) return;
 
-    // Ignora disparos de armas contra o carro (22..42)
-    if (weapon >= 22 && weapon <= 42) return;
+    GiveWeapon       = (GiveWeapon_t)aml->GetSym(hGTASA, "_ZN4CPed10GiveWeaponE11eWeaponTypejb");
+    ClearWeapons     = (ClearWeapons_t)aml->GetSym(hGTASA, "_ZN4CPed12ClearWeaponsEv");
+    SetCurrentWeapon = (SetCurrentWeapon_t)aml->GetSym(hGTASA, "_ZN4CPed16SetCurrentWeaponE11eWeaponType");
+    SetWeaponSkill   = (SetWeaponSkill_t)aml->GetSym(hGTASA, "_ZN4CPed14SetWeaponSkillE11eWeaponTypea");
+    IsAlive          = (IsAlive_t)aml->GetSym(hGTASA, "_ZNK4CPed7IsAliveEv");
+    RequestModel     = (RequestModel_t)aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii");
+    LoadAllModels    = (LoadModels_t)aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb");
 
-    void* cj = FindPlayerPed ? FindPlayerPed(0) : nullptr;
+    g_pedPool = (uint8_t**)aml->GetSym(hGTASA, "_ZN6CPools11ms_pPedPoolE");
+    g_timeMs  = (uint32_t*)aml->GetSym(hGTASA, "_ZN6CTimer22m_snTimeInMillisecondsE");
 
-    void* driver = *(void**)((uintptr_t)veh + 0x464);
-    KillOccupant(driver, cj);
-
-    for (int i = 0; i < 7; ++i)
-    {
-        void* passenger = *(void**)((uintptr_t)veh + 0x468 + 4 * i);
-        if (passenger) KillOccupant(passenger, cj);
-    }
-}
-
-DECL_HOOKv(CAutomobile_VehicleDamage, void* self, float impulse, uint16_t damagedPiece, void* pEntity, void* pVec1, void* pVec2, int weapon)
-{
-    CAutomobile_VehicleDamage(self, impulse, damagedPiece, pEntity, pVec1, pVec2, weapon);
-    HandleVehicleCrash(self, impulse, weapon);
-}
-
-DECL_HOOKv(CBike_VehicleDamage, void* self, float impulse, uint16_t damagedPiece, void* pEntity, void* pVec1, void* pVec2, int weapon)
-{
-    CBike_VehicleDamage(self, impulse, damagedPiece, pEntity, pVec1, pVec2, weapon);
-    HandleVehicleCrash(self, impulse, weapon);
-}
-
-extern "C" void OnModLoad()
-{
-    LoadConfigIni();
-
-    void* lib = aml->GetLibHandle("libGTASA.so");
-    if (!lib) return;
-
-    SET_TO(FindPlayerPed, aml->GetSym(lib, "_Z13FindPlayerPedi"));
-    SET_TO(CWorld__Players, aml->GetSym(lib, "_ZN6CWorld7PlayersE"));
-    SET_TO(CPlayerInfo__KillPlayer, aml->GetSym(lib, "_ZN11CPlayerInfo10KillPlayerEv"));
-    SET_TO(CPedIntelligence__ClearTasks, aml->GetSym(lib, "_ZN16CPedIntelligence10ClearTasksEbb"));
-
-    uintptr_t addrDamage = aml->GetSym(lib, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
-    if (addrDamage) HOOK(ComputeDamageResponse, addrDamage);
-
-    uintptr_t addrAuto = aml->GetSym(lib, "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
-    if (addrAuto) HOOK(CAutomobile_VehicleDamage, addrAuto);
-
-    uintptr_t addrBike = aml->GetSym(lib, "_ZN5CBike13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
-    if (addrBike) HOOK(CBike_VehicleDamage, addrBike);
+    HOOK_SYM("_ZN10CPlayerPed14ProcessControlEv", Hook_PlayerProcessControl, OrigProcessControl);
+    HOOK_SYM("_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb", Hook_ComputeDamageResponse, OrigComputeDmgResp);
+    HOOK_SYM("_ZN28CPedDamageResponseCalculator21ComputeWillForceDeathEP4CPedR18CPedDamageResponse", Hook_ComputeWillForceDeath, OrigComputeForceDeath);
+    HOOK_SYM("_ZN12CEventDamage17ComputeDamageAnimEP4CPedb", Hook_ComputeDamageAnim, OrigComputeDmgAnim);
 }
